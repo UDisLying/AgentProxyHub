@@ -1,0 +1,15 @@
+@import "tailwindcss";
+
+@theme {
+  --color-panel: #ffffff;
+  --color-line: #dce3ef;
+  --color-muted: #475569;
+  --color-accent: #4338ca;
+  --color-tint: #edefff;
+}
+
+body {
+  background: #f3f6fb;
+  color: #172034;
+  font-family: "Segoe UI", "Microsoft YaHei UI", sans-serif;
+}

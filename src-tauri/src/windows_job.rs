@@ -1,0 +1,278 @@
+use std::{
+    env,
+    ffi::{OsStr, OsString},
+    io,
+    mem::{size_of, size_of_val},
+    os::windows::{
+        ffi::OsStrExt,
+        io::{AsRawHandle, FromRawHandle, OwnedHandle},
+        process::CommandExt,
+    },
+    path::Path,
+    process::Command,
+    ptr::{null, null_mut},
+    time::Duration,
+};
+use windows_sys::Win32::{
+    Foundation::{HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT},
+    System::{
+        Console::{
+            AttachConsole, GenerateConsoleCtrlEvent, SetConsoleCtrlHandler, CTRL_BREAK_EVENT,
+        },
+        JobObjects::{
+            CreateJobObjectW, IsProcessInJob, JobObjectExtendedLimitInformation,
+            SetInformationJobObject, TerminateJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        },
+        Threading::{
+            CreateProcessW, DeleteProcThreadAttributeList, GetExitCodeProcess,
+            InitializeProcThreadAttributeList, UpdateProcThreadAttribute, WaitForSingleObject,
+            CREATE_NEW_CONSOLE, CREATE_UNICODE_ENVIRONMENT, DETACHED_PROCESS,
+            EXTENDED_STARTUPINFO_PRESENT, LPPROC_THREAD_ATTRIBUTE_LIST, PROCESS_INFORMATION,
+            PROC_THREAD_ATTRIBUTE_JOB_LIST, STARTF_USESHOWWINDOW, STARTUPINFOEXW,
+        },
+    },
+};
+
+pub const STOP_HELPER: &str = "--internal-mihomo-stop";
+
+pub struct JobProcess {
+    process: OwnedHandle,
+    job: OwnedHandle,
+    pid: u32,
+}
+
+struct AttributeList(LPPROC_THREAD_ATTRIBUTE_LIST);
+
+impl Drop for AttributeList {
+    fn drop(&mut self) {
+        // The backing allocation outlives the initialized list.
+        unsafe { DeleteProcThreadAttributeList(self.0) };
+    }
+}
+
+fn win32(result: i32) -> io::Result<()> {
+    if result == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+impl JobProcess {
+    pub fn spawn(binary: &Path, data_dir: &Path) -> io::Result<Self> {
+        let config = data_dir.join("config.yaml");
+        // mihomo recognizes CLASH_* environment overrides, including control listeners and scripts.
+        let mut vars: Vec<_> = env::vars_os().collect();
+        vars.sort_unstable_by_key(|(name, _)| name.to_string_lossy().to_ascii_uppercase());
+        let mut environment = Vec::new();
+        for (name, value) in vars {
+            if !name
+                .to_string_lossy()
+                .to_ascii_uppercase()
+                .starts_with("CLASH_")
+            {
+                environment.extend(
+                    name.encode_wide()
+                        .chain([b'=' as u16])
+                        .chain(value.encode_wide())
+                        .chain([0]),
+                );
+            }
+        }
+        environment.push(0);
+        let args = [
+            OsString::from("-d"),
+            data_dir.as_os_str().to_owned(),
+            OsString::from("-f"),
+            config.into_os_string(),
+        ];
+        Self::spawn_process(
+            binary,
+            &args,
+            CREATE_NEW_CONSOLE | CREATE_UNICODE_ENVIRONMENT,
+            environment.as_ptr().cast(),
+        )
+    }
+
+    pub fn spawn_agent_launcher(binary: &Path, arguments: &[OsString]) -> io::Result<Self> {
+        Self::spawn_process(binary, arguments, 0, null())
+    }
+
+    fn spawn_process(
+        binary: &Path,
+        arguments: &[OsString],
+        flags: u32,
+        environment: *const std::ffi::c_void,
+    ) -> io::Result<Self> {
+        let application: Vec<_> = binary.as_os_str().encode_wide().chain([0]).collect();
+        let mut args = command_line(binary.as_os_str(), arguments)?;
+        // All job/process handles are non-inheritable and owned by this application.
+        unsafe {
+            let job = CreateJobObjectW(null(), null());
+            if job.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            let job = OwnedHandle::from_raw_handle(job);
+            let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+            limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            win32(SetInformationJobObject(
+                job.as_raw_handle(),
+                JobObjectExtendedLimitInformation,
+                (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+                size_of_val(&limits) as u32,
+            ))?;
+
+            let mut bytes = 0;
+            InitializeProcThreadAttributeList(null_mut(), 1, 0, &mut bytes);
+            let mut storage = vec![0usize; bytes.div_ceil(size_of::<usize>())];
+            let mut jobs: [HANDLE; 1] = [job.as_raw_handle()];
+            let list = storage.as_mut_ptr().cast();
+            win32(InitializeProcThreadAttributeList(list, 1, 0, &mut bytes))?;
+            let attributes = AttributeList(list);
+            // The kernel assigns the job as part of CreateProcess, including during forced host exit.
+            win32(UpdateProcThreadAttribute(
+                attributes.0,
+                0,
+                PROC_THREAD_ATTRIBUTE_JOB_LIST as usize,
+                jobs.as_mut_ptr().cast(),
+                size_of_val(&jobs),
+                null_mut(),
+                null_mut(),
+            ))?;
+
+            let mut startup = STARTUPINFOEXW::default();
+            startup.StartupInfo.cb = size_of_val(&startup) as u32;
+            startup.StartupInfo.dwFlags = STARTF_USESHOWWINDOW;
+            startup.StartupInfo.wShowWindow = 0; // SW_HIDE
+            startup.lpAttributeList = attributes.0;
+            let mut info = PROCESS_INFORMATION::default();
+            win32(CreateProcessW(
+                application.as_ptr(),
+                args.as_mut_ptr(),
+                null(),
+                null(),
+                0,
+                EXTENDED_STARTUPINFO_PRESENT | flags,
+                environment,
+                null(),
+                &startup.StartupInfo,
+                &mut info,
+            ))?;
+            drop(OwnedHandle::from_raw_handle(info.hThread));
+            Ok(Self {
+                process: OwnedHandle::from_raw_handle(info.hProcess),
+                job,
+                pid: info.dwProcessId,
+            })
+        }
+    }
+
+    pub fn id(&self) -> u32 {
+        self.pid
+    }
+
+    pub fn wait(&self, timeout: Duration) -> io::Result<bool> {
+        // Only callers' small, bounded timeouts are passed here.
+        match unsafe {
+            WaitForSingleObject(self.process.as_raw_handle(), timeout.as_millis() as u32)
+        } {
+            WAIT_OBJECT_0 => Ok(true),
+            WAIT_TIMEOUT => Ok(false),
+            _ => Err(io::Error::last_os_error()),
+        }
+    }
+
+    pub fn exit_code(&self) -> io::Result<u32> {
+        let mut code = 0;
+        win32(unsafe { GetExitCodeProcess(self.process.as_raw_handle(), &mut code) })?;
+        Ok(code)
+    }
+
+    pub fn contains(&self, process: &OwnedHandle) -> io::Result<bool> {
+        let mut member = 0;
+        win32(unsafe {
+            IsProcessInJob(
+                process.as_raw_handle(),
+                self.job.as_raw_handle(),
+                &mut member,
+            )
+        })?;
+        Ok(member != 0)
+    }
+
+    pub fn terminate(&self) -> io::Result<()> {
+        win32(unsafe { TerminateJobObject(self.job.as_raw_handle(), 1) })
+    }
+
+    pub fn stop(&self) -> io::Result<()> {
+        // A detached helper joins mihomo's private console without changing the desktop host's console.
+        let helper = Command::new(env::current_exe()?)
+            .args([STOP_HELPER, &self.pid.to_string()])
+            .creation_flags(DETACHED_PROCESS)
+            .spawn();
+        if helper.is_ok() && self.wait(Duration::from_secs(3))? {
+            return Ok(());
+        }
+        let terminate = self.terminate();
+        if self.wait(Duration::from_secs(2))? {
+            return Ok(());
+        }
+        terminate?;
+        Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "等待 mihomo 退出超时。",
+        ))
+    }
+}
+
+fn command_line(binary: &OsStr, arguments: &[OsString]) -> io::Result<Vec<u16>> {
+    const QUOTE: u16 = b'"' as u16;
+    const BACKSLASH: u16 = b'\\' as u16;
+    let mut line = Vec::new();
+    for arg in std::iter::once(binary).chain(arguments.iter().map(OsString::as_os_str)) {
+        if !line.is_empty() {
+            line.push(b' ' as u16);
+        }
+        line.push(QUOTE);
+        let mut backslashes = 0;
+        for unit in arg.encode_wide() {
+            match unit {
+                0 => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "参数包含空字符。",
+                    ))
+                }
+                BACKSLASH => backslashes += 1,
+                _ => {
+                    let escaped = if unit == QUOTE {
+                        backslashes * 2 + 1
+                    } else {
+                        backslashes
+                    };
+                    line.extend(std::iter::repeat_n(BACKSLASH, escaped));
+                    backslashes = 0;
+                    line.push(unit);
+                }
+            }
+        }
+        line.extend(std::iter::repeat_n(BACKSLASH, backslashes * 2));
+        line.push(QUOTE);
+    }
+    line.push(0);
+    Ok(line)
+}
+
+unsafe extern "system" fn ignore_break(event: u32) -> i32 {
+    i32::from(event == CTRL_BREAK_EVENT)
+}
+
+pub fn send_break(pid: u32) -> io::Result<()> {
+    // This runs in the detached helper, which exits immediately after sending the signal.
+    unsafe {
+        win32(AttachConsole(pid))?;
+        win32(SetConsoleCtrlHandler(Some(ignore_break), 1))?;
+        win32(GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, 0))
+    }
+}

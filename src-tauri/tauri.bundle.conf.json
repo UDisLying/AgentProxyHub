@@ -1,0 +1,10 @@
+{
+  "bundle": {
+    "active": true,
+    "externalBin": ["binaries/mihomo", "binaries/proxylane"],
+    "resources": {
+      "binaries/ProxyLaneHook32.dll": "ProxyLaneHook32.dll",
+      "binaries/ProxyLaneHook64.dll": "ProxyLaneHook64.dll"
+    }
+  }
+}
