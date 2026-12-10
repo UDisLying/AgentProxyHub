@@ -63,24 +63,11 @@ impl JobProcess {
     pub fn spawn(binary: &Path, data_dir: &Path) -> io::Result<Self> {
         let config = data_dir.join("config.yaml");
         // mihomo recognizes CLASH_* environment overrides, including control listeners and scripts.
-        let mut vars: Vec<_> = env::vars_os().collect();
-        vars.sort_unstable_by_key(|(name, _)| name.to_string_lossy().to_ascii_uppercase());
-        let mut environment = Vec::new();
-        for (name, value) in vars {
-            if !name
-                .to_string_lossy()
-                .to_ascii_uppercase()
-                .starts_with("CLASH_")
-            {
-                environment.extend(
-                    name.encode_wide()
-                        .chain([b'=' as u16])
-                        .chain(value.encode_wide())
-                        .chain([0]),
-                );
-            }
-        }
-        environment.push(0);
+        let environment = build_environment(
+            env::vars_os(),
+            |name| !name.to_ascii_uppercase().starts_with("CLASH_"),
+            &[],
+        );
         let args = [
             OsString::from("-d"),
             data_dir.as_os_str().to_owned(),
@@ -95,8 +82,19 @@ impl JobProcess {
         )
     }
 
-    pub fn spawn_agent_launcher(binary: &Path, arguments: &[OsString]) -> io::Result<Self> {
-        Self::spawn_process(binary, arguments, 0, null())
+    pub fn spawn_agent_launcher(
+        binary: &Path,
+        arguments: &[OsString],
+        proxy_url: &str,
+        no_proxy: &str,
+    ) -> io::Result<Self> {
+        let environment = build_agent_environment(env::vars_os(), proxy_url, no_proxy);
+        Self::spawn_process(
+            binary,
+            arguments,
+            CREATE_UNICODE_ENVIRONMENT,
+            environment.as_ptr().cast(),
+        )
     }
 
     fn spawn_process(
@@ -274,5 +272,100 @@ pub fn send_break(pid: u32) -> io::Result<()> {
         win32(AttachConsole(pid))?;
         win32(SetConsoleCtrlHandler(Some(ignore_break), 1))?;
         win32(GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, 0))
+    }
+}
+
+fn build_agent_environment<I>(vars: I, proxy_url: &str, no_proxy: &str) -> Vec<u16>
+where
+    I: IntoIterator<Item = (OsString, OsString)>,
+{
+    build_environment(
+        vars,
+        |name| {
+            !matches!(
+                name.to_ascii_uppercase().as_str(),
+                "HTTP_PROXY" | "HTTPS_PROXY" | "ALL_PROXY" | "NO_PROXY"
+            )
+        },
+        &[
+            ("HTTP_PROXY", proxy_url),
+            ("HTTPS_PROXY", proxy_url),
+            ("NO_PROXY", no_proxy),
+        ],
+    )
+}
+
+fn build_environment<I, F>(vars: I, keep: F, overrides: &[(&str, &str)]) -> Vec<u16>
+where
+    I: IntoIterator<Item = (OsString, OsString)>,
+    F: Fn(&str) -> bool,
+{
+    let mut entries: Vec<(OsString, OsString)> = vars
+        .into_iter()
+        .filter(|(name, _)| keep(&name.to_string_lossy()))
+        .collect();
+    for &(name, value) in overrides {
+        entries.push((OsString::from(name), OsString::from(value)));
+    }
+    entries.sort_unstable_by_key(|(name, _)| name.to_string_lossy().to_ascii_uppercase());
+    let mut environment = Vec::new();
+    for (name, value) in entries {
+        environment.extend(
+            name.encode_wide()
+                .chain([b'=' as u16])
+                .chain(value.encode_wide())
+                .chain([0]),
+        );
+    }
+    if environment.is_empty() {
+        environment.push(0);
+    }
+    environment.push(0);
+    environment
+}
+
+#[cfg(test)]
+mod tests {
+    use super::build_agent_environment;
+    use std::ffi::OsString;
+
+    fn decode_block(block: &[u16]) -> Vec<String> {
+        block
+            .split(|&unit| unit == 0)
+            .filter(|entry| !entry.is_empty())
+            .map(String::from_utf16_lossy)
+            .collect()
+    }
+
+    #[test]
+    fn agent_environment_overrides_system_proxy_vars_and_clears_all_proxy() {
+        let base = vec![
+            (OsString::from("Path"), OsString::from(r"C:\Windows")),
+            (
+                OsString::from("http_proxy"),
+                OsString::from("http://127.0.0.1:10808"),
+            ),
+            (
+                OsString::from("HTTPS_PROXY"),
+                OsString::from("http://127.0.0.1:10808"),
+            ),
+            (
+                OsString::from("ALL_PROXY"),
+                OsString::from("socks5://127.0.0.1:10808"),
+            ),
+            (OsString::from("no_proxy"), OsString::from("example.local")),
+        ];
+        let block = build_agent_environment(base, "http://127.0.0.1:10818", "localhost,127.0.0.1,::1");
+        let entries = decode_block(&block);
+        assert_eq!(
+            entries,
+            vec![
+                "HTTPS_PROXY=http://127.0.0.1:10818",
+                "HTTP_PROXY=http://127.0.0.1:10818",
+                "NO_PROXY=localhost,127.0.0.1,::1",
+                r"Path=C:\Windows",
+            ]
+        );
+        assert!(block.ends_with(&[0, 0]));
     }
 }

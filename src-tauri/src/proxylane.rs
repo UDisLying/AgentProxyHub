@@ -39,6 +39,8 @@ use windows_sys::Win32::{
 
 const PROFILE: &str = "AgentProxyHub";
 const RUNTIME_DIR: &str = "runtime";
+const NO_PROXY_LIST: &str = "localhost,127.0.0.1,::1";
+const CHROMIUM_BYPASS_LIST: &str = "localhost;127.0.0.1;[::1];<local>";
 #[cfg(target_arch = "aarch64")]
 const NATIVE_EXE: &str = "ProxyLaneARM64.exe";
 #[cfg(not(target_arch = "aarch64"))]
@@ -120,6 +122,7 @@ impl ProxyLaneHost {
         }
         let ready = unsafe { OwnedHandle::from_raw_handle(ready) };
 
+        let proxy_url = format!("http://127.0.0.1:{MIXED_PORT}");
         let mut args = vec![
             OsString::from("--auto"),
             "--profile".into(),
@@ -131,7 +134,12 @@ impl ProxyLaneHost {
             event_name.into(),
             "--".into(),
         ];
-        args.extend(agent.args.iter().map(OsString::from));
+        args.extend(build_target_args(
+            &target,
+            &target_identity,
+            &agent.args,
+            &proxy_url,
+        ));
 
         let host_alive = self
             .host
@@ -141,7 +149,8 @@ impl ProxyLaneHost {
         if !host_alive {
             self.stop();
             let runtime_exe = stage_runtime(data_dir)?;
-            let host = JobProcess::spawn_agent_launcher(&runtime_exe, &args)?;
+            let host =
+                JobProcess::spawn_agent_launcher(&runtime_exe, &args, &proxy_url, NO_PROXY_LIST)?;
             let result = wait_for_target(
                 &host,
                 None,
@@ -173,10 +182,16 @@ impl ProxyLaneHost {
                     path
                 }
             };
-            let mut dispatcher = Command::new(&runtime_exe)
+            let mut dispatcher = Command::new(&runtime_exe);
+            dispatcher
                 .args(&args)
-                .creation_flags(CREATE_NO_WINDOW)
-                .spawn()?;
+                .env_remove("ALL_PROXY")
+                .env_remove("all_proxy")
+                .env("HTTP_PROXY", &proxy_url)
+                .env("HTTPS_PROXY", &proxy_url)
+                .env("NO_PROXY", NO_PROXY_LIST)
+                .creation_flags(CREATE_NO_WINDOW);
+            let mut dispatcher = dispatcher.spawn()?;
             let host = self.host.as_ref().expect("host checked alive");
             let result = wait_for_target(
                 host,
@@ -323,6 +338,63 @@ fn is_multi_instance_shell(identity: &Path) -> bool {
         name.to_ascii_lowercase().as_str(),
         "powershell.exe" | "pwsh.exe" | "cmd.exe" | "wt.exe" | "windowsterminal.exe"
     )
+}
+
+fn is_chromium_based(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "antigravity.exe"
+            | "chrome.exe"
+            | "msedge.exe"
+            | "brave.exe"
+            | "code.exe"
+            | "cursor.exe"
+            | "windsurf.exe"
+            | "trae.exe"
+            | "trae cn.exe"
+            | "kiro.exe"
+            | "claude.exe"
+            | "gemini.exe"
+            | "chatgpt.exe"
+            | "chatgpt-desktop.exe"
+    )
+}
+
+fn build_target_args(
+    target: &Path,
+    target_identity: &Path,
+    configured: &[String],
+    proxy_url: &str,
+) -> Vec<OsString> {
+    let mut args = Vec::new();
+    if is_chromium_based(target) || is_chromium_based(target_identity) {
+        let has_proxy_override = configured.iter().any(|arg| {
+            let lower = arg.to_ascii_lowercase();
+            lower == "--no-proxy-server"
+                || lower == "--proxy-auto-detect"
+                || lower == "--proxy-server"
+                || lower.starts_with("--proxy-server=")
+                || lower == "--proxy-pac-url"
+                || lower.starts_with("--proxy-pac-url=")
+        });
+        let has_bypass_override = configured.iter().any(|arg| {
+            let lower = arg.to_ascii_lowercase();
+            lower == "--proxy-bypass-list" || lower.starts_with("--proxy-bypass-list=")
+        });
+        if !has_proxy_override {
+            args.push(OsString::from(format!("--proxy-server={proxy_url}")));
+            if !has_bypass_override {
+                args.push(OsString::from(format!(
+                    "--proxy-bypass-list={CHROMIUM_BYPASS_LIST}"
+                )));
+            }
+        }
+    }
+    args.extend(configured.iter().map(OsString::from));
+    args
 }
 
 pub(crate) fn find_running_by_identity(expected: &Path) -> io::Result<Vec<u32>> {
@@ -609,5 +681,36 @@ mod tests {
         cleanup_legacy_launch_dirs(dir.path());
         assert!(!legacy.exists());
         assert!(runtime.join("portable.flag").is_file());
+    }
+
+    #[test]
+    fn injects_chromium_proxy_flags_without_overriding_explicit_user_flags() {
+        let agy = Path::new(r"C:\Users\Test\AppData\Local\Programs\antigravity\Antigravity.exe");
+        let args = build_target_args(agy, agy, &["--disable-quic".into()], "http://127.0.0.1:10818");
+        assert_eq!(
+            args,
+            vec![
+                OsString::from("--proxy-server=http://127.0.0.1:10818"),
+                OsString::from(format!("--proxy-bypass-list={CHROMIUM_BYPASS_LIST}")),
+                OsString::from("--disable-quic"),
+            ]
+        );
+
+        let custom = build_target_args(
+            agy,
+            agy,
+            &["--no-proxy-server".into()],
+            "http://127.0.0.1:10818",
+        );
+        assert_eq!(custom, vec![OsString::from("--no-proxy-server")]);
+
+        let shell = Path::new(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe");
+        let shell_args = build_target_args(
+            shell,
+            shell,
+            &["-NoExit".into()],
+            "http://127.0.0.1:10818",
+        );
+        assert_eq!(shell_args, vec![OsString::from("-NoExit")]);
     }
 }
