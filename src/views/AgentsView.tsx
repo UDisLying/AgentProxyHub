@@ -325,7 +325,7 @@ export default function AgentsView({ coreRunning }: { coreRunning: boolean }) {
               <button type="button" className={button + " justify-self-start"} onClick={() => setDraft({ ...draft, args: [...draft.args, ""] })}>添加参数</button>
             </fieldset>
             <div className="flex flex-wrap gap-4 text-sm text-muted">
-              <label className="flex items-center gap-2"><input type="checkbox" checked={draft.proxyChildren} onChange={(event) => setDraft({ ...draft, proxyChildren: event.target.checked })} />代理子进程</label>
+              <label className="flex items-center gap-2"><input type="checkbox" checked={draft.proxyChildren} onChange={(event) => setDraft({ ...draft, proxyChildren: event.target.checked })} />代理子进程（单 ProxyLane 宿主统一开启）</label>
               <label className="flex items-center gap-2"><input type="checkbox" checked={draft.isUwp} onChange={(event) => setDraft({ ...draft, isUwp: event.target.checked })} />需要 UWP 回环豁免</label>
             </div>
             {draft.isUwp && (

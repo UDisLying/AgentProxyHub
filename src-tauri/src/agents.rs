@@ -1,4 +1,8 @@
-use crate::{agent_detect, proxylane::AgentProcess, uwp_helper};
+use crate::{
+    agent_detect,
+    proxylane::{AgentProcess, ProxyLaneHost},
+    uwp_helper,
+};
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, fs, io, path::Path, sync::Arc};
 
@@ -23,6 +27,7 @@ pub struct AgentStatus {
 #[derive(Default)]
 pub struct Agents {
     pub running: HashMap<String, Arc<AgentProcess>>,
+    host: ProxyLaneHost,
 }
 
 impl Agents {
@@ -52,9 +57,13 @@ impl Agents {
             .into_iter()
             .find(|agent| agent.id == id)
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "找不到该 Agent。"))?;
-        let target = Arc::new(AgentProcess::launch(dir, &config)?);
+        let target = Arc::new(self.host.launch_agent(dir, &config)?);
         self.running.insert(id.to_owned(), target.clone());
         Ok(target)
+    }
+
+    pub fn stop_host(&mut self) {
+        self.host.stop();
     }
 
     pub fn remove(&self, dir: &Path, id: &str) -> io::Result<()> {

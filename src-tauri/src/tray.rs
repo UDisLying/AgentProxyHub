@@ -123,6 +123,9 @@ pub fn quit(app: AppHandle) {
         for target in targets.values() {
             let _ = target.kill();
         }
+        if let Ok(mut agents) = app.state::<Mutex<Agents>>().lock() {
+            agents.stop_host();
+        }
         if let Ok(mut core) = app.state::<Mutex<CoreManager>>().lock() {
             let _ = core.stop();
         }

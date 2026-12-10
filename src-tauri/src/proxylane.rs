@@ -13,13 +13,15 @@ use std::{
     os::windows::{
         ffi::OsStringExt,
         io::{AsRawHandle, FromRawHandle, OwnedHandle},
+        process::CommandExt,
     },
     path::{Path, PathBuf},
+    process::{Child, Command},
     ptr::null,
+    sync::atomic::{AtomicU64, Ordering},
     thread,
     time::{Duration, Instant},
 };
-use tempfile::TempDir;
 use windows_sys::Win32::{
     Foundation::{INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT},
     System::{
@@ -29,27 +31,63 @@ use windows_sys::Win32::{
         },
         Threading::{
             CreateEventW, OpenProcess, QueryFullProcessImageNameW, TerminateProcess,
-            WaitForSingleObject, INFINITE, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
-            PROCESS_TERMINATE,
+            WaitForSingleObject, CREATE_NO_WINDOW, INFINITE, PROCESS_QUERY_LIMITED_INFORMATION,
+            PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
         },
     },
 };
 
 const PROFILE: &str = "AgentProxyHub";
+const RUNTIME_DIR: &str = "runtime";
 #[cfg(target_arch = "aarch64")]
 const NATIVE_EXE: &str = "ProxyLaneARM64.exe";
 #[cfg(not(target_arch = "aarch64"))]
 const NATIVE_EXE: &str = "ProxyLane64.exe";
 
+static LAUNCH_SEQ: AtomicU64 = AtomicU64::new(1);
+
 pub struct AgentProcess {
     pid: u32,
     target: OwnedHandle,
-    launcher: JobProcess,
-    _portable: TempDir,
 }
 
 impl AgentProcess {
-    pub fn launch(data_dir: &Path, agent: &AgentConfig) -> io::Result<Self> {
+    pub fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    pub fn is_running(&self) -> bool {
+        matches!(wait_for(&self.target, 0), Ok(false))
+    }
+
+    pub fn wait_for_exit(&self) {
+        let _ = wait_for(&self.target, INFINITE);
+    }
+
+    pub fn kill(&self) -> io::Result<()> {
+        terminate_process_tree(self.pid);
+        if wait_for(&self.target, 2000)? {
+            return Ok(());
+        }
+        Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "等待 Agent 退出超时。",
+        ))
+    }
+}
+
+#[derive(Default)]
+pub struct ProxyLaneHost {
+    host: Option<JobProcess>,
+    runtime_exe: Option<PathBuf>,
+}
+
+impl ProxyLaneHost {
+    pub fn launch_agent(
+        &mut self,
+        data_dir: &Path,
+        agent: &AgentConfig,
+    ) -> io::Result<AgentProcess> {
         let (target, target_identity) = resolve_launch_target(agent)?;
         if !is_multi_instance_shell(&target_identity) {
             let running_pids = find_running_by_identity(&target_identity)?;
@@ -72,98 +110,169 @@ impl AgentProcess {
         let existing_pids: HashSet<u32> = find_running_by_identity(&target_identity)?
             .into_iter()
             .collect();
-        let portable = stage_portable(data_dir, agent.proxy_children)?;
-        let nonce = portable.path().file_name().expect("temporary folder name");
-        let event_name = format!(
-            r"Local\AgentProxyHub.ProxyLane.{}.{}",
-            std::process::id(),
-            nonce.to_string_lossy()
-        );
+
+        let seq = LAUNCH_SEQ.fetch_add(1, Ordering::Relaxed);
+        let event_name = format!(r"Local\AgentProxyHub.ProxyLane.{}.{}", std::process::id(), seq);
         let wide_event: Vec<_> = event_name.encode_utf16().chain([0]).collect();
         let ready = unsafe { CreateEventW(null(), 1, 0, wide_event.as_ptr()) };
         if ready.is_null() {
             return Err(io::Error::last_os_error());
         }
         let ready = unsafe { OwnedHandle::from_raw_handle(ready) };
+
         let mut args = vec![
             OsString::from("--auto"),
             "--profile".into(),
             PROFILE.into(),
             "--run".into(),
             target.as_os_str().to_owned(),
-            "--wait-exit".into(),
             "--literal-arguments".into(),
             "--bootstrap-event".into(),
             event_name.into(),
             "--".into(),
         ];
         args.extend(agent.args.iter().map(OsString::from));
-        let launcher = JobProcess::spawn_agent_launcher(&portable.path().join(NATIVE_EXE), &args)?;
-        let deadline = Instant::now() + Duration::from_secs(15);
-        loop {
-            let acknowledged = wait_for(&ready, 50)?;
-            if acknowledged {
-                if let Some((pid, process)) =
-                    find_target(&launcher, &target_identity, &existing_pids, agent.is_uwp)?
-                {
-                    return Ok(Self {
+
+        let host_alive = self
+            .host
+            .as_ref()
+            .is_some_and(|host| matches!(host.wait(Duration::ZERO), Ok(false)));
+
+        if !host_alive {
+            self.stop();
+            let runtime_exe = stage_runtime(data_dir)?;
+            let host = JobProcess::spawn_agent_launcher(&runtime_exe, &args)?;
+            let result = wait_for_target(
+                &host,
+                None,
+                &ready,
+                &target_identity,
+                &existing_pids,
+                agent.is_uwp,
+            );
+            match result {
+                Ok((pid, process)) => {
+                    self.host = Some(host);
+                    self.runtime_exe = Some(runtime_exe);
+                    Ok(AgentProcess {
                         pid,
                         target: process,
-                        launcher,
-                        _portable: portable,
-                    });
+                    })
+                }
+                Err(err) => {
+                    let _ = host.terminate();
+                    Err(err)
                 }
             }
-            if launcher.wait(Duration::ZERO)? {
-                let code = launcher.exit_code()?;
-                return Err(io::Error::other(format!(
-                    "ProxyLane 已退出，未能跟踪 Agent（退出码 {code}）。"
-                )));
+        } else {
+            let runtime_exe = match &self.runtime_exe {
+                Some(path) if path.is_file() => path.clone(),
+                _ => {
+                    let path = stage_runtime(data_dir)?;
+                    self.runtime_exe = Some(path.clone());
+                    path
+                }
+            };
+            let mut dispatcher = Command::new(&runtime_exe)
+                .args(&args)
+                .creation_flags(CREATE_NO_WINDOW)
+                .spawn()?;
+            let host = self.host.as_ref().expect("host checked alive");
+            let result = wait_for_target(
+                host,
+                Some(&mut dispatcher),
+                &ready,
+                &target_identity,
+                &existing_pids,
+                agent.is_uwp,
+            );
+            if result.is_err() {
+                let _ = dispatcher.kill();
+                let _ = dispatcher.wait();
+                if self
+                    .host
+                    .as_ref()
+                    .is_some_and(|h| !matches!(h.wait(Duration::ZERO), Ok(false)))
+                {
+                    self.host = None;
+                }
+            } else {
+                // Ensure the short-lived CLI forwarder handle is reaped without blocking long.
+                let _ = dispatcher.try_wait();
             }
-            if Instant::now() >= deadline {
-                let detail = if acknowledged {
-                    "ProxyLane 已启动目标，但目标未留在托管进程树中。请检查目标是否为打包应用、需要提权或复用了已有进程。"
-                } else {
-                    "等待 ProxyLane 确认启动超时。"
-                };
-                return Err(io::Error::new(io::ErrorKind::TimedOut, detail));
-            }
-            if acknowledged {
-                thread::sleep(Duration::from_millis(50));
-            }
+            result.map(|(pid, process)| AgentProcess {
+                pid,
+                target: process,
+            })
         }
     }
 
-    pub fn pid(&self) -> u32 {
-        self.pid
-    }
-
-    pub fn is_running(&self) -> bool {
-        matches!(wait_for(&self.target, 0), Ok(false))
-    }
-
-    pub fn wait_for_exit(&self) {
-        let _ = wait_for(&self.target, INFINITE);
-        // Allow ProxyLane to finish its own shutdown before cleaning up the job and portable files.
-        let _ = self.launcher.wait(Duration::from_secs(2));
-        let _ = self.launcher.terminate();
-    }
-
-    pub fn kill(&self) -> io::Result<()> {
-        self.launcher.terminate()?;
-        if wait_for(&self.target, 500)? {
-            return Ok(());
+    pub fn stop(&mut self) {
+        if let Some(host) = self.host.take() {
+            let _ = host.terminate();
+            let _ = host.wait(Duration::from_secs(2));
         }
-        // Packaged (UWP/MSIX) targets break away into Windows' own AppModel job,
-        // so terminating the launcher job alone does not terminate the target tree.
-        terminate_process_tree(self.pid);
-        if wait_for(&self.target, 2000)? {
-            return Ok(());
+    }
+}
+
+impl Drop for ProxyLaneHost {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn wait_for_target(
+    host: &JobProcess,
+    mut dispatcher: Option<&mut Child>,
+    ready: &OwnedHandle,
+    target_identity: &Path,
+    existing_pids: &HashSet<u32>,
+    is_uwp: bool,
+) -> io::Result<(u32, OwnedHandle)> {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut dispatched = false;
+    loop {
+        if let Some(child) = dispatcher.as_deref_mut() {
+            if !dispatched {
+                if let Some(status) = child.try_wait()? {
+                    if status.success() {
+                        dispatched = true;
+                    } else {
+                        let code = status.code().unwrap_or(-1);
+                        return Err(io::Error::other(format!(
+                            "ProxyLane 派发目标应用失败（退出码 {code}）。"
+                        )));
+                    }
+                }
+            }
         }
-        Err(io::Error::new(
-            io::ErrorKind::TimedOut,
-            "等待 Agent 退出超时。",
-        ))
+
+        let acknowledged = wait_for(ready, 50)? || dispatched;
+        if acknowledged {
+            if let Some(found) = find_target(host, target_identity, existing_pids, is_uwp)? {
+                return Ok(found);
+            }
+        }
+
+        if host.wait(Duration::ZERO)? {
+            let code = host.exit_code()?;
+            return Err(io::Error::other(format!(
+                "ProxyLane 宿主进程已退出（退出码 {code}）。"
+            )));
+        }
+
+        if Instant::now() >= deadline {
+            let detail = if acknowledged {
+                "ProxyLane 已启动目标，但未能跟踪到新进程。请检查目标是否为打包应用、需要提权或复用了已有进程。"
+            } else {
+                "等待 ProxyLane 确认启动超时。"
+            };
+            return Err(io::Error::new(io::ErrorKind::TimedOut, detail));
+        }
+
+        if acknowledged {
+            thread::sleep(Duration::from_millis(50));
+        }
     }
 }
 
@@ -241,7 +350,7 @@ pub(crate) fn find_running_by_identity(expected: &Path) -> io::Result<Vec<u32>> 
 }
 
 fn find_target(
-    launcher: &JobProcess,
+    host: &JobProcess,
     expected: &Path,
     existing_pids: &HashSet<u32>,
     is_uwp: bool,
@@ -261,10 +370,10 @@ fn find_target(
     let mut more = unsafe { Process32FirstW(snapshot.as_raw_handle(), &mut entry) };
     while more != 0 {
         let pid = entry.th32ProcessID;
-        if pid != 0 && pid != launcher.id() {
-            let direct_child = entry.th32ParentProcessID == launcher.id();
+        if pid != 0 && pid != host.id() && !existing_pids.contains(&pid) {
+            let direct_child = entry.th32ParentProcessID == host.id();
             if let Some(process) = open_matching_image(pid, expected)? {
-                let in_job = launcher.contains(&process).unwrap_or(false);
+                let in_job = host.contains(&process).unwrap_or(false);
                 if in_job {
                     if direct_child {
                         return Ok(Some((pid, process)));
@@ -272,12 +381,10 @@ fn find_target(
                     if in_job_fallback.is_none() {
                         in_job_fallback = Some((pid, process));
                     }
-                } else if !existing_pids.contains(&pid) {
-                    if direct_child && detached_direct.is_none() {
-                        detached_direct = Some((pid, process));
-                    } else if is_uwp && detached_uwp.is_none() {
-                        detached_uwp = Some((pid, process));
-                    }
+                } else if direct_child && detached_direct.is_none() {
+                    detached_direct = Some((pid, process));
+                } else if is_uwp && detached_uwp.is_none() {
+                    detached_uwp = Some((pid, process));
                 }
             }
         }
@@ -360,7 +467,7 @@ fn terminate_pid(pid: u32) {
     }
 }
 
-fn stage_portable(data_dir: &Path, proxy_children: bool) -> io::Result<TempDir> {
+fn stage_runtime(data_dir: &Path) -> io::Result<PathBuf> {
     let installed = env::current_exe()?.with_file_name("proxylane.exe");
     let development = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("binaries")
@@ -381,30 +488,69 @@ fn stage_portable(data_dir: &Path, proxy_children: bool) -> io::Result<TempDir> 
         modules.push("ProxyLaneHookARM64.dll");
     }
     let storage = data_dir.join("proxylane");
-    fs::create_dir_all(&storage)?;
-    let folder = tempfile::Builder::new()
-        .prefix("launch-")
-        .tempdir_in(storage)?;
-    fs::copy(&binary, folder.path().join(NATIVE_EXE))?;
+    let runtime = storage.join(RUNTIME_DIR);
+    fs::create_dir_all(&runtime)?;
+    cleanup_legacy_launch_dirs(&storage);
+
+    let dest_exe = runtime.join(NATIVE_EXE);
+    sync_file_if_changed(&binary, &dest_exe)?;
     for module in modules {
-        fs::copy(root.join(module), folder.path().join(module)).map_err(|err| {
+        let src = root.join(module);
+        let dst = runtime.join(module);
+        sync_file_if_changed(&src, &dst).map_err(|err| {
             io::Error::new(
                 err.kind(),
                 format!("无法加载 ProxyLane 组件 {module}：{err}"),
             )
         })?;
     }
-    fs::write(folder.path().join("portable.flag"), b"")?;
-    fs::write(folder.path().join("ProxyLane.ini"), profile(proxy_children))?;
-    Ok(folder)
+    fs::write(runtime.join("portable.flag"), b"")?;
+    fs::write(runtime.join("ProxyLane.ini"), profile())?;
+    Ok(dest_exe)
 }
 
-fn profile(proxy_children: bool) -> Vec<u8> {
+fn sync_file_if_changed(src: &Path, dst: &Path) -> io::Result<()> {
+    let src_meta = fs::metadata(src)?;
+    if let Ok(dst_meta) = fs::metadata(dst) {
+        if src_meta.len() == dst_meta.len()
+            && src_meta.modified().ok() == dst_meta.modified().ok()
+        {
+            return Ok(());
+        }
+    }
+    match fs::copy(src, dst) {
+        Ok(_) => Ok(()),
+        // If an older target process still holds the hook DLL open, keep using the existing copy
+        // when it already has the same size.
+        Err(_) if dst.is_file() && fs::metadata(dst).is_ok_and(|m| m.len() == src_meta.len()) => {
+            Ok(())
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn cleanup_legacy_launch_dirs(storage: &Path) {
+    let Ok(entries) = fs::read_dir(storage) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir()
+            && path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("launch-"))
+        {
+            let _ = fs::remove_dir_all(path);
+        }
+    }
+}
+
+fn profile() -> Vec<u8> {
     let settings = format!(
         "[options]\r\nlastselected={PROFILE}\r\nDecryptHTTPS=0\r\nDecryptQUIC=0\r\n\
         [proxy_{PROFILE}]\r\nType=SOCKS5\r\nHost=127.0.0.1\r\nPort={MIXED_PORT}\r\n\
-        HookChildProcess={}\r\nHookTCP=1\r\nHookUDP=1\r\nBlockUDP=0\r\ndnsOpt=1\r\n",
-        u8::from(proxy_children),
+        HookChildProcess=1\r\nHookTCP=1\r\nHookUDP=1\r\nBlockUDP=0\r\ndnsOpt=1\r\n",
     );
     [0xfeff]
         .into_iter()
@@ -418,23 +564,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sets_loopback_socks_remote_dns_and_opt_in_children() {
-        for inherit in [false, true] {
-            let bytes = profile(inherit);
-            let wide: Vec<_> = bytes
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|chunk| u16::from_le_bytes(*chunk))
-                .collect();
-            assert_eq!(wide[0], 0xfeff);
-            let text = String::from_utf16(&wide[1..]).unwrap();
-            assert!(text.contains(&format!(
-                "Type=SOCKS5\r\nHost=127.0.0.1\r\nPort={MIXED_PORT}"
-            )));
-            assert!(text.contains("dnsOpt=1"));
-            assert!(text.contains(&format!("HookChildProcess={}", u8::from(inherit))));
-        }
+    fn sets_loopback_socks_remote_dns_and_shared_child_hook() {
+        let bytes = profile();
+        let wide: Vec<_> = bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|chunk| u16::from_le_bytes(*chunk))
+            .collect();
+        assert_eq!(wide[0], 0xfeff);
+        let text = String::from_utf16(&wide[1..]).unwrap();
+        assert!(text.contains(&format!(
+            "Type=SOCKS5\r\nHost=127.0.0.1\r\nPort={MIXED_PORT}"
+        )));
+        assert!(text.contains("dnsOpt=1"));
+        assert!(text.contains("HookChildProcess=1"));
     }
 
     #[test]
@@ -451,5 +595,19 @@ mod tests {
         assert!(!is_multi_instance_shell(Path::new(
             r"C:\Program Files\Google\Chrome\Application\chrome.exe"
         )));
+    }
+
+    #[test]
+    fn cleanup_legacy_launch_dirs_preserves_shared_runtime() {
+        let dir = tempfile::tempdir().unwrap();
+        let legacy = dir.path().join("launch-old123");
+        let runtime = dir.path().join(RUNTIME_DIR);
+        fs::create_dir_all(&legacy).unwrap();
+        fs::create_dir_all(&runtime).unwrap();
+        fs::write(runtime.join("portable.flag"), b"").unwrap();
+
+        cleanup_legacy_launch_dirs(dir.path());
+        assert!(!legacy.exists());
+        assert!(runtime.join("portable.flag").is_file());
     }
 }

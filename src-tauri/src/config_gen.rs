@@ -6,7 +6,19 @@ pub const MIXED_PORT: u16 = 10818;
 pub const CONTROLLER_PORT: u16 = 9090;
 pub const JMS_PROVIDER: &str = "jms";
 pub const HEALTH_URL: &str = "https://www.gstatic.com/generate_204";
-const DOH: &[&str] = &["https://1.1.1.1/dns-query", "https://8.8.8.8/dns-query"];
+const DEFAULT_NAMESERVERS: &[&str] = &["223.5.5.5", "119.29.29.29", "1.1.1.1", "8.8.8.8"];
+const DIRECT_NAMESERVERS: &[&str] = &[
+    "https://223.5.5.5/dns-query",
+    "https://1.12.12.12/dns-query",
+    "system",
+];
+const NAMESERVERS: &[&str] = &[
+    "https://223.5.5.5/dns-query",
+    "https://1.12.12.12/dns-query",
+    "https://1.1.1.1/dns-query",
+    "https://8.8.8.8/dns-query",
+    "system",
+];
 
 pub fn render(subscription: Option<&str>, provider: &str, secret: &str) -> io::Result<String> {
     let mut config = json!({
@@ -21,8 +33,10 @@ pub fn render(subscription: Option<&str>, provider: &str, secret: &str) -> io::R
         "dns": {
             "enable": true,
             "enhanced-mode": "fake-ip",
-            "default-nameserver": DOH,
-            "nameserver": DOH
+            "default-nameserver": DEFAULT_NAMESERVERS,
+            "nameserver": NAMESERVERS,
+            "direct-nameserver": DIRECT_NAMESERVERS,
+            "proxy-server-nameserver": DIRECT_NAMESERVERS
         },
         "rules": [
             "IP-CIDR,127.0.0.0/8,DIRECT,no-resolve",
@@ -143,6 +157,17 @@ mod tests {
         assert_eq!(cfg["proxy-providers"]["jms-3"]["proxy"], "DIRECT");
         assert_eq!(cfg["proxy-groups"][0]["use"], json!(["jms-3"]));
         assert_eq!(cfg["proxy-groups"][1]["use"], json!(["jms-3"]));
+    }
+
+    #[test]
+    fn dns_includes_direct_reachable_resolvers_for_subscription_updates() {
+        let cfg: Value =
+            serde_yaml_ng::from_str(&render(None, JMS_PROVIDER, "test-secret").unwrap()).unwrap();
+        let dns = &cfg["dns"];
+        assert_eq!(dns["default-nameserver"], json!(DEFAULT_NAMESERVERS));
+        assert_eq!(dns["nameserver"], json!(NAMESERVERS));
+        assert_eq!(dns["direct-nameserver"], json!(DIRECT_NAMESERVERS));
+        assert_eq!(dns["proxy-server-nameserver"], json!(DIRECT_NAMESERVERS));
     }
 
     #[test]
