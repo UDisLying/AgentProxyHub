@@ -1,5 +1,6 @@
 import { Activity, CircleStop, Network, Play, Radio, ShieldCheck } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
+import { stopMonitorSession, syncMonitor } from "./api/monitorStore";
 import { coreStart, coreStatus, coreStop, type CoreStatus } from "./api/tauri";
 import NodesView from "./views/NodesView";
 import AgentsView from "./views/AgentsView";
@@ -52,6 +53,12 @@ export default function App() {
   }
 
   const running = status?.running === true;
+
+  useEffect(() => {
+    syncMonitor(running, status?.pid ?? null);
+  }, [running, status?.pid]);
+
+  useEffect(() => () => stopMonitorSession(), []);
   const label = pending === "start"
     ? "正在启动"
     : pending === "stop"
@@ -71,7 +78,7 @@ export default function App() {
             <span className="text-lg font-semibold tracking-tight">AgentProxyHub</span>
           </div>
           <nav aria-label="主导航" className="flex gap-1 rounded-lg bg-slate-100 p-1">
-            {([["core", "内核"], ["nodes", "节点"], ["agents", "Agent"], ["logs", "监控"]] as const).map(([id, title]) => (
+            {([["core", "内核"], ["nodes", "节点"], ["agents", "应用"], ["logs", "监控"]] as const).map(([id, title]) => (
               <button
                 key={id}
                 type="button"

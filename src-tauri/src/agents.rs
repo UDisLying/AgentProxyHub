@@ -1,4 +1,4 @@
-use crate::{proxylane::AgentProcess, uwp_helper};
+use crate::{agent_detect, proxylane::AgentProcess, uwp_helper};
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, fs, io, path::Path, sync::Arc};
 
@@ -107,6 +107,12 @@ pub fn save(dir: &Path, mut agent: AgentConfig) -> io::Result<()> {
     }
     if !agent.exe_path.is_empty() {
         executable(&agent.exe_path)?;
+        if let Some(alias) = uwp_helper::resolve_app_exec_alias(Path::new(&agent.exe_path)) {
+            agent.is_uwp = true;
+            if agent.uwp_package_name.is_empty() {
+                agent.uwp_package_name = alias.package_family_name;
+            }
+        }
     }
     if agent.args.iter().any(|arg| arg.contains('\0')) {
         return Err(io::Error::new(
@@ -116,6 +122,11 @@ pub fn save(dir: &Path, mut agent: AgentConfig) -> io::Result<()> {
     }
     if agent.is_uwp && !agent.uwp_package_name.is_empty() {
         uwp_helper::validate_package(&agent.uwp_package_name)?;
+        if agent.exe_path.is_empty() {
+            if let Some(pkg) = uwp_helper::resolve_package(&agent.uwp_package_name) {
+                agent.exe_path = pkg.launch_path;
+            }
+        }
     }
     let mut configs = read(dir)?;
     if let Some(existing) = configs.iter_mut().find(|existing| existing.id == agent.id) {
@@ -132,11 +143,11 @@ pub fn executable(value: &str) -> io::Result<&Path> {
         || !path
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
-        || !path.is_file()
+        || (!path.is_file() && !uwp_helper::is_app_exec_alias(path))
     {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "请选择有效的 .exe 可执行文件。",
+            "请选择有效的 .exe 可执行文件或 UWP 应用别名。",
         ));
     }
     Ok(path)
@@ -159,10 +170,15 @@ fn defaults() -> Vec<AgentConfig> {
     let powershell = std::env::var_os("SystemRoot")
         .map(|root| Path::new(&root).join(r"System32\WindowsPowerShell\v1.0\powershell.exe"))
         .unwrap_or_default();
-    [
+    let detected = agent_detect::detect_agents();
+    let find_detected = |id: &str| detected.iter().find(|item| item.id == id);
+
+    let mut items = vec![
         ("antigravity", "Antigravity IDE", "", false, vec![]),
         ("claude-desktop", "Claude Desktop", "", false, vec![]),
         ("codex-desktop", "Codex Desktop", "", true, vec![]),
+        ("gemini-desktop", "Gemini", "", false, vec![]),
+        ("google-chrome", "Google Chrome", "", false, vec![]),
         (
             "powershell-agent",
             "AI CLI 终端 (PowerShell)",
@@ -181,7 +197,18 @@ fn defaults() -> Vec<AgentConfig> {
         is_uwp,
         uwp_package_name: String::new(),
     })
-    .collect()
+    .collect::<Vec<_>>();
+
+    for item in &mut items {
+        if item.exe_path.is_empty() {
+            if let Some(found) = find_detected(&item.id) {
+                item.exe_path = found.exe_path.clone();
+                item.is_uwp = found.is_uwp;
+                item.uwp_package_name = found.uwp_package_name.clone();
+            }
+        }
+    }
+    items
 }
 
 #[cfg(test)]
@@ -201,6 +228,6 @@ mod tests {
         assert_eq!(stored.args, agent.args);
         assert!(!stored.proxy_children);
         Agents::default().remove(dir.path(), &agent.id).unwrap();
-        assert_eq!(read(dir.path()).unwrap().len(), 3);
+        assert_eq!(read(dir.path()).unwrap().len(), 5);
     }
 }

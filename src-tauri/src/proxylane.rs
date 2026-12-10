@@ -1,9 +1,11 @@
 use crate::{
     agents::{self, AgentConfig},
     config_gen::MIXED_PORT,
+    uwp_helper,
     windows_job::JobProcess,
 };
 use std::{
+    collections::HashSet,
     env,
     ffi::OsString,
     fs, io,
@@ -26,8 +28,9 @@ use windows_sys::Win32::{
             TH32CS_SNAPPROCESS,
         },
         Threading::{
-            CreateEventW, OpenProcess, QueryFullProcessImageNameW, WaitForSingleObject, INFINITE,
-            PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+            CreateEventW, OpenProcess, QueryFullProcessImageNameW, TerminateProcess,
+            WaitForSingleObject, INFINITE, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+            PROCESS_TERMINATE,
         },
     },
 };
@@ -47,8 +50,28 @@ pub struct AgentProcess {
 
 impl AgentProcess {
     pub fn launch(data_dir: &Path, agent: &AgentConfig) -> io::Result<Self> {
-        let target = agents::executable(&agent.exe_path)?;
-        let target_identity = fs::canonicalize(target)?;
+        let (target, target_identity) = resolve_launch_target(agent)?;
+        if !is_multi_instance_shell(&target_identity) {
+            let running_pids = find_running_by_identity(&target_identity)?;
+            if !running_pids.is_empty() {
+                let pid_list = running_pids
+                    .iter()
+                    .take(5)
+                    .map(u32::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!(
+                        "检测到「{}」已在运行（PID: {}），不允许后台重复启动相同应用。请先彻底关闭已运行的实例，再通过 AgentProxyHub 代理启动。",
+                        agent.name, pid_list
+                    ),
+                ));
+            }
+        }
+        let existing_pids: HashSet<u32> = find_running_by_identity(&target_identity)?
+            .into_iter()
+            .collect();
         let portable = stage_portable(data_dir, agent.proxy_children)?;
         let nonce = portable.path().file_name().expect("temporary folder name");
         let event_name = format!(
@@ -80,7 +103,9 @@ impl AgentProcess {
         loop {
             let acknowledged = wait_for(&ready, 50)?;
             if acknowledged {
-                if let Some((pid, process)) = find_target(&launcher, &target_identity)? {
+                if let Some((pid, process)) =
+                    find_target(&launcher, &target_identity, &existing_pids, agent.is_uwp)?
+                {
                     return Ok(Self {
                         pid,
                         target: process,
@@ -126,6 +151,12 @@ impl AgentProcess {
 
     pub fn kill(&self) -> io::Result<()> {
         self.launcher.terminate()?;
+        if wait_for(&self.target, 500)? {
+            return Ok(());
+        }
+        // Packaged (UWP/MSIX) targets break away into Windows' own AppModel job,
+        // so terminating the launcher job alone does not terminate the target tree.
+        terminate_process_tree(self.pid);
         if wait_for(&self.target, 2000)? {
             return Ok(());
         }
@@ -144,7 +175,48 @@ fn wait_for(handle: &OwnedHandle, milliseconds: u32) -> io::Result<bool> {
     }
 }
 
-fn find_target(launcher: &JobProcess, expected: &Path) -> io::Result<Option<(u32, OwnedHandle)>> {
+pub(crate) fn resolve_launch_target(agent: &AgentConfig) -> io::Result<(PathBuf, PathBuf)> {
+    let resolved_uwp = if agent.is_uwp && !agent.uwp_package_name.is_empty() {
+        uwp_helper::resolve_package(&agent.uwp_package_name)
+    } else {
+        None
+    };
+
+    let launch_path = if !agent.exe_path.is_empty() && agents::executable(&agent.exe_path).is_ok() {
+        PathBuf::from(&agent.exe_path)
+    } else if let Some(pkg) = &resolved_uwp {
+        agents::executable(&pkg.launch_path)?.to_path_buf()
+    } else {
+        agents::executable(&agent.exe_path)?.to_path_buf()
+    };
+
+    let identity = if let Some(alias) = uwp_helper::resolve_app_exec_alias(&launch_path) {
+        fs::canonicalize(&alias.executable_path)?
+    } else if let Ok(canonical) = fs::canonicalize(&launch_path) {
+        canonical
+    } else if let Some(pkg) = &resolved_uwp {
+        fs::canonicalize(&pkg.executable_path)?
+    } else {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "无法解析 Agent 的可执行文件路径。",
+        ));
+    };
+
+    Ok((launch_path, identity))
+}
+
+fn is_multi_instance_shell(identity: &Path) -> bool {
+    let Some(name) = identity.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "powershell.exe" | "pwsh.exe" | "cmd.exe" | "wt.exe" | "windowsterminal.exe"
+    )
+}
+
+pub(crate) fn find_running_by_identity(expected: &Path) -> io::Result<Vec<u32>> {
     let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
     if snapshot == INVALID_HANDLE_VALUE {
         return Err(io::Error::last_os_error());
@@ -154,23 +226,67 @@ fn find_target(launcher: &JobProcess, expected: &Path) -> io::Result<Option<(u32
         dwSize: size_of::<PROCESSENTRY32W>() as u32,
         ..Default::default()
     };
+    let mut pids = Vec::new();
+    let current_pid = std::process::id();
     let mut more = unsafe { Process32FirstW(snapshot.as_raw_handle(), &mut entry) };
     while more != 0 {
-        if entry.th32ParentProcessID == launcher.id() {
-            if let Some(process) = matching_process(entry.th32ProcessID, launcher, expected)? {
-                return Ok(Some((entry.th32ProcessID, process)));
+        if entry.th32ProcessID != 0 && entry.th32ProcessID != current_pid {
+            if open_matching_image(entry.th32ProcessID, expected)?.is_some() {
+                pids.push(entry.th32ProcessID);
             }
         }
         more = unsafe { Process32NextW(snapshot.as_raw_handle(), &mut entry) };
     }
-    Ok(None)
+    Ok(pids)
 }
 
-fn matching_process(
-    pid: u32,
+fn find_target(
     launcher: &JobProcess,
     expected: &Path,
-) -> io::Result<Option<OwnedHandle>> {
+    existing_pids: &HashSet<u32>,
+    is_uwp: bool,
+) -> io::Result<Option<(u32, OwnedHandle)>> {
+    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if snapshot == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    let snapshot = unsafe { OwnedHandle::from_raw_handle(snapshot) };
+    let mut entry = PROCESSENTRY32W {
+        dwSize: size_of::<PROCESSENTRY32W>() as u32,
+        ..Default::default()
+    };
+    let mut in_job_fallback: Option<(u32, OwnedHandle)> = None;
+    let mut detached_direct: Option<(u32, OwnedHandle)> = None;
+    let mut detached_uwp: Option<(u32, OwnedHandle)> = None;
+    let mut more = unsafe { Process32FirstW(snapshot.as_raw_handle(), &mut entry) };
+    while more != 0 {
+        let pid = entry.th32ProcessID;
+        if pid != 0 && pid != launcher.id() {
+            let direct_child = entry.th32ParentProcessID == launcher.id();
+            if let Some(process) = open_matching_image(pid, expected)? {
+                let in_job = launcher.contains(&process).unwrap_or(false);
+                if in_job {
+                    if direct_child {
+                        return Ok(Some((pid, process)));
+                    }
+                    if in_job_fallback.is_none() {
+                        in_job_fallback = Some((pid, process));
+                    }
+                } else if !existing_pids.contains(&pid) {
+                    if direct_child && detached_direct.is_none() {
+                        detached_direct = Some((pid, process));
+                    } else if is_uwp && detached_uwp.is_none() {
+                        detached_uwp = Some((pid, process));
+                    }
+                }
+            }
+        }
+        more = unsafe { Process32NextW(snapshot.as_raw_handle(), &mut entry) };
+    }
+    Ok(in_job_fallback.or(detached_direct).or(detached_uwp))
+}
+
+fn open_matching_image(pid: u32, expected: &Path) -> io::Result<Option<OwnedHandle>> {
     let handle = unsafe {
         OpenProcess(
             PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
@@ -182,7 +298,7 @@ fn matching_process(
         return Ok(None);
     }
     let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
-    if !launcher.contains(&handle)? || wait_for(&handle, 0)? {
+    if wait_for(&handle, 0)? {
         return Ok(None);
     }
     let mut path = vec![0u16; 32768];
@@ -197,6 +313,51 @@ fn matching_process(
     let matches = fs::canonicalize(path)
         .is_ok_and(|path| path.as_os_str().eq_ignore_ascii_case(expected.as_os_str()));
     Ok(matches.then_some(handle))
+}
+
+fn terminate_process_tree(root_pid: u32) {
+    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if snapshot == INVALID_HANDLE_VALUE {
+        terminate_pid(root_pid);
+        return;
+    }
+    let snapshot = unsafe { OwnedHandle::from_raw_handle(snapshot) };
+    let mut entries = Vec::new();
+    let mut entry = PROCESSENTRY32W {
+        dwSize: size_of::<PROCESSENTRY32W>() as u32,
+        ..Default::default()
+    };
+    let mut more = unsafe { Process32FirstW(snapshot.as_raw_handle(), &mut entry) };
+    while more != 0 {
+        entries.push((entry.th32ProcessID, entry.th32ParentProcessID));
+        more = unsafe { Process32NextW(snapshot.as_raw_handle(), &mut entry) };
+    }
+    let mut tree = vec![root_pid];
+    let mut seen = HashSet::from([root_pid]);
+    let mut idx = 0;
+    while idx < tree.len() {
+        let parent = tree[idx];
+        idx += 1;
+        for &(pid, ppid) in &entries {
+            if ppid == parent && seen.insert(pid) {
+                tree.push(pid);
+            }
+        }
+    }
+    // Terminate children first, then the root process.
+    for &pid in tree.iter().rev() {
+        terminate_pid(pid);
+    }
+}
+
+fn terminate_pid(pid: u32) {
+    let handle = unsafe { OpenProcess(PROCESS_TERMINATE, 0, pid) };
+    if !handle.is_null() {
+        let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
+        unsafe {
+            TerminateProcess(handle.as_raw_handle(), 1);
+        }
+    }
 }
 
 fn stage_portable(data_dir: &Path, proxy_children: bool) -> io::Result<TempDir> {
@@ -274,5 +435,21 @@ mod tests {
             assert!(text.contains("dnsOpt=1"));
             assert!(text.contains(&format!("HookChildProcess={}", u8::from(inherit))));
         }
+    }
+
+    #[test]
+    fn shell_executables_allow_multiple_instances_while_gui_apps_do_not() {
+        assert!(is_multi_instance_shell(Path::new(
+            r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
+        )));
+        assert!(is_multi_instance_shell(Path::new(
+            r"C:\Program Files\PowerShell\7\pwsh.exe"
+        )));
+        assert!(!is_multi_instance_shell(Path::new(
+            r"C:\Program Files\WindowsApps\OpenAI.Codex\app\ChatGPT.exe"
+        )));
+        assert!(!is_multi_instance_shell(Path::new(
+            r"C:\Program Files\Google\Chrome\Application\chrome.exe"
+        )));
     }
 }

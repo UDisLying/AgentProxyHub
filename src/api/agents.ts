@@ -11,6 +11,20 @@ export interface AgentConfig {
   uwpPackageName: string;
 }
 
+export interface DetectedAgent extends AgentConfig {
+  source: string;
+}
+
+export interface InstalledUwpApp {
+  displayName: string;
+  packageFamilyName: string;
+  packageFullName: string;
+  installLocation: string;
+  executablePath: string;
+  aliasPath: string | null;
+  launchPath: string;
+}
+
 export interface AgentStatus {
   id: string;
   pid: number;
@@ -24,6 +38,9 @@ export const pickAgentExe = () => invoke<string | null>("pick_agent_exe");
 export const launchAgent = (id: string) => invoke<number>("launch_agent", { id });
 export const killAgent = (pid: number) => invoke<void>("kill_agent", { pid });
 export const fixUwpLoopback = (packageName: string) => invoke<string>("fix_uwp_loopback", { packageName });
+export const detectAgents = () => invoke<DetectedAgent[]>("detect_agents");
+export const listUwpApps = () => invoke<InstalledUwpApp[]>("list_uwp_apps");
+
 export async function onAgentsChanged(handler: () => void) {
   const stopListeningToExit = await listen<AgentStatus>("agent-exited", handler);
   try {

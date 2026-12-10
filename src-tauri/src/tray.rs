@@ -149,7 +149,9 @@ fn launch(app: AppHandle, id: String) {
     tauri::async_runtime::spawn(async move {
         let result = async {
             crate::core_start(app.clone()).await?;
-            crate::launch_agent(app.clone(), id).await
+            crate::launch_agent_inner(app.clone(), id)
+                .await
+                .map_err(|err| err.to_string())
         }
         .await;
         if let Err(error) = result {
@@ -176,7 +178,7 @@ fn available_agents(app: &AppHandle) -> Vec<(String, String, bool)> {
     agents::read(&dir)
         .unwrap_or_default()
         .into_iter()
-        .filter(|item| !item.exe_path.is_empty())
+        .filter(|item| !item.exe_path.is_empty() || (item.is_uwp && !item.uwp_package_name.is_empty()))
         .map(|item| {
             let running = agents
                 .running

@@ -2,7 +2,7 @@ use serde::Deserialize;
 use serde_json::json;
 use std::{collections::BTreeMap, fs, io, path::Path};
 
-pub const MIXED_PORT: u16 = 10808;
+pub const MIXED_PORT: u16 = 10818;
 pub const CONTROLLER_PORT: u16 = 9090;
 pub const JMS_PROVIDER: &str = "jms";
 pub const HEALTH_URL: &str = "https://www.gstatic.com/generate_204";
@@ -37,6 +37,7 @@ pub fn render(subscription: Option<&str>, provider: &str, secret: &str) -> io::R
             (provider): {
                 "type": "http",
                 "url": url,
+                "proxy": "DIRECT",
                 "interval": 3600,
                 "health-check": { "enable": true, "url": HEALTH_URL, "interval": 300 }
             }
@@ -106,7 +107,7 @@ mod tests {
     fn without_subscription_only_local_routes_are_allowed() {
         let cfg: Value =
             serde_yaml_ng::from_str(&render(None, JMS_PROVIDER, "test-secret").unwrap()).unwrap();
-        assert_eq!(cfg["mixed-port"], 10808);
+        assert_eq!(cfg["mixed-port"], 10818);
         assert_eq!(cfg["external-controller"], "127.0.0.1:9090");
         assert_eq!(cfg["allow-lan"], false);
         assert_eq!(cfg["tun"]["enable"], false);
@@ -121,6 +122,8 @@ mod tests {
         assert_eq!(subscription(Some(&yaml)).unwrap().as_deref(), Some(url));
         let cfg: Value = serde_yaml_ng::from_str(&yaml).unwrap();
         assert_eq!(cfg["proxy-providers"]["jms"]["url"], url);
+        assert_eq!(cfg["proxy-providers"]["jms"]["proxy"], "DIRECT");
+        assert!(cfg.get("proxies").is_none());
         assert_eq!(
             cfg["proxy-providers"]["jms"]["health-check"]["interval"],
             300
@@ -137,6 +140,7 @@ mod tests {
         let cfg: Value = serde_yaml_ng::from_str(&yaml).unwrap();
         assert!(cfg["proxy-providers"].get(JMS_PROVIDER).is_none());
         assert_eq!(cfg["proxy-providers"]["jms-3"]["url"], url);
+        assert_eq!(cfg["proxy-providers"]["jms-3"]["proxy"], "DIRECT");
         assert_eq!(cfg["proxy-groups"][0]["use"], json!(["jms-3"]));
         assert_eq!(cfg["proxy-groups"][1]["use"], json!(["jms-3"]));
     }

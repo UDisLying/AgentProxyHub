@@ -1,0 +1,10 @@
+AgentProxyHub packages the following upstream components as separate binaries.
+
+* mihomo v1.19.34 (GNU General Public License version 3)
+  License: mihomo-GPL-3.0.txt
+  Corresponding source and build configuration:
+  https://github.com/MetaCubeX/mihomo/tree/v1.19.34
+
+* ProxyLane v1.6.0 and its Hook DLLs (MIT License)
+  License: ProxyLane-MIT.txt
+  Source: https://github.com/threatexpert/ProxyLane/tree/v1.6.0

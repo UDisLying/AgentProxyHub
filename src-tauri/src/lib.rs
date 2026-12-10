@@ -1,11 +1,13 @@
 #![cfg(windows)]
 
+mod agent_detect;
 mod agents;
 mod config_gen;
 mod core_manager;
 mod mihomo;
 mod monitor;
 mod proxylane;
+mod single_instance;
 mod tray;
 mod uwp_helper;
 mod windows_job;
@@ -20,7 +22,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 use tauri::{ipc::Channel, AppHandle, Emitter, Manager, RunEvent};
-use tauri_plugin_dialog::DialogExt;
+use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
 
 async fn with_core<T: Send + 'static>(
     app: AppHandle,
@@ -199,13 +201,17 @@ async fn pick_agent_exe(app: AppHandle) -> Result<Option<String>, String> {
     .map_err(|err| err.to_string())?
 }
 
-#[tauri::command]
-async fn launch_agent(app: AppHandle, id: String) -> Result<u32, String> {
-    with_core(app.clone(), |core| core.controller().map(|_| ())).await?;
-    let dir = data_dir(&app)?;
+pub(crate) async fn launch_agent_inner(app: AppHandle, id: String) -> Result<u32, io::Error> {
+    with_core(app.clone(), |core| core.controller().map(|_| ()))
+        .await
+        .map_err(io::Error::other)?;
+    let dir = data_dir(&app).map_err(io::Error::other)?;
+    let state_app = app.clone();
     let event_app = app.clone();
     let agent_id = id.clone();
-    let pid = with_agents(app.clone(), move |agents| {
+    let pid = tauri::async_runtime::spawn_blocking(move || {
+        let state = state_app.state::<Mutex<Agents>>();
+        let mut agents = state.lock().map_err(|err| io::Error::other(err.to_string()))?;
         check_running(&event_app)?;
         let target = agents.start(&dir, &id)?;
         let pid = target.pid();
@@ -235,10 +241,30 @@ async fn launch_agent(app: AppHandle, id: String) -> Result<u32, String> {
         }
         Ok(pid)
     })
-    .await?;
+    .await
+    .map_err(|err| io::Error::other(err.to_string()))??;
     let _ = app.emit("agent-started", AgentStatus { id: agent_id, pid });
     tray::refresh(&app);
     Ok(pid)
+}
+
+#[tauri::command]
+async fn launch_agent(app: AppHandle, id: String) -> Result<u32, String> {
+    match launch_agent_inner(app.clone(), id).await {
+        Ok(pid) => Ok(pid),
+        Err(err) => {
+            let message = err.to_string();
+            if err.kind() == io::ErrorKind::AlreadyExists && !app.state::<tray::Shutdown>().started()
+            {
+                app.dialog()
+                    .message(message.clone())
+                    .title("应用已在运行")
+                    .kind(MessageDialogKind::Warning)
+                    .show(|_| {});
+            }
+            Err(message)
+        }
+    }
 }
 
 #[tauri::command]
@@ -262,6 +288,20 @@ async fn fix_uwp_loopback(package_name: String) -> Result<String, String> {
         .map_err(|err| err.to_string())
 }
 
+#[tauri::command]
+async fn detect_agents() -> Result<Vec<agent_detect::DetectedAgent>, String> {
+    tauri::async_runtime::spawn_blocking(agent_detect::detect_agents)
+        .await
+        .map_err(|err| err.to_string())
+}
+
+#[tauri::command]
+async fn list_uwp_apps() -> Result<Vec<uwp_helper::InstalledUwpApp>, String> {
+    tauri::async_runtime::spawn_blocking(uwp_helper::list_installed_packages)
+        .await
+        .map_err(|err| err.to_string())
+}
+
 pub fn run() {
     let mut args = std::env::args_os().skip(1);
     if args.next().as_deref() == Some(std::ffi::OsStr::new(windows_job::STOP_HELPER)) {
@@ -272,6 +312,18 @@ pub fn run() {
             .is_some_and(|pid| windows_job::send_break(pid).is_ok());
         std::process::exit(if result { 0 } else { 1 });
     }
+
+    let _single_instance = match single_instance::SingleInstanceGuard::acquire() {
+        Ok(Some(guard)) => guard,
+        Ok(None) => {
+            single_instance::notify_already_running();
+            return;
+        }
+        Err(err) => {
+            eprintln!("single instance check failed: {err}");
+            return;
+        }
+    };
 
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
@@ -304,6 +356,8 @@ pub fn run() {
             launch_agent,
             kill_agent,
             fix_uwp_loopback,
+            detect_agents,
+            list_uwp_apps,
         ])
         .build(tauri::generate_context!())
         .expect("failed to initialize AgentProxyHub")

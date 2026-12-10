@@ -4,7 +4,10 @@
     "externalBin": ["binaries/mihomo", "binaries/proxylane"],
     "resources": {
       "binaries/ProxyLaneHook32.dll": "ProxyLaneHook32.dll",
-      "binaries/ProxyLaneHook64.dll": "ProxyLaneHook64.dll"
+      "binaries/ProxyLaneHook64.dll": "ProxyLaneHook64.dll",
+      "licenses/THIRD-PARTY-NOTICES.txt": "licenses/THIRD-PARTY-NOTICES.txt",
+      "licenses/mihomo-GPL-3.0.txt": "licenses/mihomo-GPL-3.0.txt",
+      "licenses/ProxyLane-MIT.txt": "licenses/ProxyLane-MIT.txt"
     }
   }
 }
