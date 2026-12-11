@@ -30,6 +30,19 @@ pub fn render(subscription: Option<&str>, provider: &str, secret: &str) -> io::R
         "secret": secret,
         "tun": { "enable": false },
         "profile": { "store-selected": true },
+        // Some Chromium network services resolve locally before the SOCKS hook sees
+        // the connection. Recover the hostname from TLS for public IP-only requests.
+        "sniffer": {
+            "enable": true,
+            "force-dns-mapping": false,
+            "parse-pure-ip": true,
+            "override-destination": true,
+            "sniff": { "TLS": { "ports": [443] } },
+            "skip-dst-address": [
+                "127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16",
+                "169.254.0.0/16", "::1/128", "fc00::/7", "fe80::/10"
+            ]
+        },
         "dns": {
             "enable": true,
             "enhanced-mode": "fake-ip",
@@ -168,6 +181,22 @@ mod tests {
         assert_eq!(dns["nameserver"], json!(NAMESERVERS));
         assert_eq!(dns["direct-nameserver"], json!(DIRECT_NAMESERVERS));
         assert_eq!(dns["proxy-server-nameserver"], json!(DIRECT_NAMESERVERS));
+    }
+
+    #[test]
+    fn recovers_hostname_for_public_tls_connections_using_an_ip() {
+        let cfg: Value =
+            serde_yaml_ng::from_str(&render(None, JMS_PROVIDER, "test-secret").unwrap()).unwrap();
+        let sniffer = &cfg["sniffer"];
+        assert_eq!(sniffer["enable"], true);
+        assert_eq!(sniffer["parse-pure-ip"], true);
+        assert_eq!(sniffer["override-destination"], true);
+        assert_eq!(sniffer["force-dns-mapping"], false);
+        assert_eq!(sniffer["sniff"], json!({ "TLS": { "ports": [443] } }));
+        assert!(sniffer["skip-dst-address"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("127.0.0.0/8")));
     }
 
     #[test]

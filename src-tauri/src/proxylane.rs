@@ -1,4 +1,5 @@
 use crate::{
+    agent_detect,
     agents::{self, AgentConfig},
     config_gen::MIXED_PORT,
     uwp_helper,
@@ -306,8 +307,12 @@ pub(crate) fn resolve_launch_target(agent: &AgentConfig) -> io::Result<(PathBuf,
         None
     };
 
-    let launch_path = if !agent.exe_path.is_empty() && agents::executable(&agent.exe_path).is_ok() {
-        PathBuf::from(&agent.exe_path)
+    let configured_path = Path::new(&agent.exe_path);
+    let gemini_target = agent_detect::resolve_gemini_launcher(configured_path);
+    let launch_path = if let Some(target) = gemini_target {
+        target
+    } else if !agent.exe_path.is_empty() && agents::executable(&agent.exe_path).is_ok() {
+        configured_path.to_path_buf()
     } else if let Some(pkg) = &resolved_uwp {
         agents::executable(&pkg.launch_path)?.to_path_buf()
     } else {
@@ -344,6 +349,8 @@ fn is_chromium_based(path: &Path) -> bool {
     let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
         return false;
     };
+    // Gemini refuses to start with Chromium proxy overrides. It uses the
+    // ProxyLane hook and the same environment as other non-Chromium targets.
     matches!(
         name.to_ascii_lowercase().as_str(),
         "antigravity.exe"
@@ -357,7 +364,6 @@ fn is_chromium_based(path: &Path) -> bool {
             | "trae cn.exe"
             | "kiro.exe"
             | "claude.exe"
-            | "gemini.exe"
             | "chatgpt.exe"
             | "chatgpt-desktop.exe"
     )
@@ -712,5 +718,16 @@ mod tests {
             "http://127.0.0.1:10818",
         );
         assert_eq!(shell_args, vec![OsString::from("-NoExit")]);
+    }
+
+    #[test]
+    fn gemini_uses_proxylane_without_chromium_proxy_switches() {
+        // The Gemini launcher forwards command-line switches to the desktop app,
+        // which refuses to start when it sees Chromium proxy overrides.
+        let launcher = Path::new(r"C:\Users\Test\AppData\Local\Google\Gemini\Gemini.exe");
+        let app = Path::new(r"C:\Users\Test\AppData\Local\Google\Gemini\app-1.26.0\Gemini.exe");
+        for path in [launcher, app] {
+            assert!(build_target_args(path, path, &[], "http://127.0.0.1:10818").is_empty());
+        }
     }
 }

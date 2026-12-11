@@ -323,6 +323,46 @@ fn detect_gemini_desktop() -> Option<DetectedAgent> {
     })
 }
 
+pub(crate) fn resolve_gemini_launcher(path: &Path) -> Option<PathBuf> {
+    let root = env_path("LOCALAPPDATA")?.join(r"Google\Gemini");
+    resolve_gemini_in(&root, path)
+}
+
+fn resolve_gemini_in(root: &Path, path: &Path) -> Option<PathBuf> {
+    let launcher = root.join("Gemini.exe");
+    let app_dir = path.parent()?;
+    let is_stale_version = !path.is_file()
+        && app_dir
+            .parent()
+            .is_some_and(|parent| parent.as_os_str().eq_ignore_ascii_case(root.as_os_str()))
+        && gemini_version(app_dir).is_some()
+        && path.file_name()?.eq_ignore_ascii_case("Gemini.exe");
+    if !launcher.as_os_str().eq_ignore_ascii_case(path.as_os_str()) && !is_stale_version {
+        return None;
+    }
+
+    fs::read_dir(root)
+        .ok()?
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let dir = entry.path();
+            let version = gemini_version(&dir)?;
+            let executable = dir.join("Gemini.exe");
+            is_exe(&executable).then_some((version, executable))
+        })
+        .max()
+        .map(|(_, executable)| executable)
+}
+
+fn gemini_version(dir: &Path) -> Option<Vec<u32>> {
+    dir.file_name()?
+        .to_str()?
+        .strip_prefix("app-")?
+        .split('.')
+        .map(|part| part.parse().ok())
+        .collect()
+}
+
 fn detect_chrome() -> Option<DetectedAgent> {
     let mut candidates = Vec::new();
     if let Some(pf) = env_path("ProgramFiles") {
@@ -633,5 +673,27 @@ mod tests {
                 });
             assert!(identity.is_absolute());
         }
+    }
+
+    #[test]
+    fn resolves_gemini_launcher_and_removed_versions_to_current_app() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let launcher = root.join("Gemini.exe");
+        let older = root.join("app-1.9.0/Gemini.exe");
+        let current = root.join("app-1.26.0/Gemini.exe");
+        for exe in [&older, &current] {
+            fs::create_dir_all(exe.parent().unwrap()).unwrap();
+            fs::write(exe, []).unwrap();
+        }
+        fs::create_dir(root.join("app-2.0.0")).unwrap();
+
+        assert_eq!(resolve_gemini_in(root, &launcher), Some(current.clone()));
+        assert_eq!(
+            resolve_gemini_in(root, &root.join("app-1.8.0/Gemini.exe")),
+            Some(current)
+        );
+        assert_eq!(resolve_gemini_in(root, &older), None);
+        assert_eq!(resolve_gemini_in(root, &root.join("Custom.exe")), None);
     }
 }
