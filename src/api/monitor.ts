@@ -15,6 +15,7 @@ export interface Connection {
     destinationPort: string;
     network: string;
     process: string;
+    processPath?: string;
   };
   upload: number;
   download: number;

@@ -1,4 +1,4 @@
-use crate::config_gen::{CONTROLLER_PORT, HEALTH_URL, JMS_PROVIDER};
+use crate::config_gen::{HEALTH_URL, JMS_PROVIDER};
 use reqwest::{
     blocking::{Client, RequestBuilder, Response},
     redirect::Policy,
@@ -15,25 +15,32 @@ pub struct Controller {
     client: Client,
     secret: String,
     provider: String,
+    controller_port: u16,
 }
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Nodes {
-    selected: String,
-    auto_available: bool,
-    proxies: Vec<Node>,
+    pub selected: String,
+    pub auto_available: bool,
+    pub proxies: Vec<Node>,
 }
 
 #[derive(Deserialize, Serialize)]
-struct Node {
-    name: String,
+pub struct Node {
+    pub name: String,
     #[serde(rename = "type")]
-    kind: String,
+    pub kind: String,
+}
+
+#[derive(Deserialize)]
+struct Selector {
+    now: String,
+    all: Vec<String>,
 }
 
 impl Controller {
-    pub fn new(secret: String) -> io::Result<Self> {
+    pub fn new(secret: String, controller_port: u16) -> io::Result<Self> {
         let client = Client::builder()
             .no_proxy()
             .redirect(Policy::none())
@@ -45,6 +52,7 @@ impl Controller {
             client,
             secret,
             provider: JMS_PROVIDER.into(),
+            controller_port,
         })
     }
 
@@ -52,11 +60,16 @@ impl Controller {
         &self.secret
     }
 
+    pub fn controller_port(&self) -> u16 {
+        self.controller_port
+    }
+
     pub fn with_provider(&self, provider: String) -> Self {
         Self {
             client: self.client.clone(),
             secret: self.secret.clone(),
             provider,
+            controller_port: self.controller_port,
         }
     }
 
@@ -73,11 +86,6 @@ impl Controller {
 
     pub fn list(&self) -> io::Result<Nodes> {
         #[derive(Deserialize)]
-        struct Selector {
-            now: String,
-            all: Vec<String>,
-        }
-        #[derive(Deserialize)]
         struct Provider {
             proxies: Option<Vec<Node>>,
         }
@@ -91,9 +99,9 @@ impl Controller {
             let provider: Provider = decode(
                 send(
                     self.request(Method::GET, &self.provider_path()),
-                    "读取 JMS 节点",
+                    "读取订阅节点",
                 )?,
-                "读取 JMS 节点",
+                "读取订阅节点",
             )?;
             provider.proxies.unwrap_or_default()
         } else {
@@ -106,11 +114,31 @@ impl Controller {
         })
     }
 
+    pub fn restore_selection(&self, preferred: Option<&str>) {
+        let Ok(resp) = send(self.request(Method::GET, SELECTOR), "读取代理组") else {
+            return;
+        };
+        let Ok(selector) = decode::<Selector>(resp, "读取代理组") else {
+            return;
+        };
+        if let Some(target) = preferred.filter(|s| !s.is_empty()) {
+            if selector.all.iter().any(|item| item == target) {
+                if selector.now != target {
+                    let _ = self.select(target);
+                }
+                return;
+            }
+        }
+        if selector.now == "REJECT" && selector.all.iter().any(|item| item == "Agent-Auto") {
+            let _ = self.select("Agent-Auto");
+        }
+    }
+
     pub fn update_provider(&self) -> io::Result<()> {
         send(
             self.request(Method::PUT, &self.provider_path())
                 .timeout(Duration::from_secs(45)),
-            "更新 JMS 订阅",
+            "更新订阅",
         )?;
         Ok(())
     }
@@ -159,9 +187,68 @@ impl Controller {
         Ok(Some(result.delay))
     }
 
+    /// Probes the currently active `Agent-Select` outbound chain end-to-end.
+    pub fn active_chain_delay(&self) -> io::Result<(String, Option<u16>)> {
+        #[derive(Deserialize)]
+        struct Delay {
+            delay: u16,
+        }
+
+        let selector: Selector = decode(
+            send(self.request(Method::GET, SELECTOR), "读取代理组")?,
+            "读取代理组",
+        )?;
+        let active_label = if selector.now == "Agent-Auto" {
+            if let Ok(resp) = send(
+                self.request(Method::GET, &["proxies", "Agent-Auto"]),
+                "读取自动组",
+            ) {
+                if let Ok(auto_sel) = decode::<Selector>(resp, "读取自动组") {
+                    if !auto_sel.now.is_empty() {
+                        format!("Agent-Auto ({})", auto_sel.now)
+                    } else {
+                        selector.now.clone()
+                    }
+                } else {
+                    selector.now.clone()
+                }
+            } else {
+                selector.now.clone()
+            }
+        } else {
+            selector.now.clone()
+        };
+
+        if selector.now == "REJECT" {
+            return Ok((active_label, None));
+        }
+
+        let response = self
+            .request(Method::GET, &["proxies", "Agent-Select", "delay"])
+            .query(&[
+                ("url", HEALTH_URL),
+                ("timeout", "5000"),
+                ("expected", "204"),
+            ])
+            .timeout(Duration::from_secs(8))
+            .send()
+            .map_err(|err| request_error(&err, "代理链路自检"))?;
+
+        if matches!(
+            response.status(),
+            StatusCode::SERVICE_UNAVAILABLE
+                | StatusCode::GATEWAY_TIMEOUT
+                | StatusCode::BAD_GATEWAY
+        ) {
+            return Ok((active_label, None));
+        }
+        let result: Delay = decode(check(response, "代理链路自检")?, "代理链路自检")?;
+        Ok((active_label, Some(result.delay)))
+    }
+
     fn request(&self, method: Method, path: &[&str]) -> RequestBuilder {
         self.client
-            .request(method, endpoint(path))
+            .request(method, endpoint(self.controller_port, path))
             .bearer_auth(&self.secret)
     }
 
@@ -170,9 +257,9 @@ impl Controller {
     }
 }
 
-fn endpoint(path: &[&str]) -> Url {
-    let mut url =
-        Url::parse(&format!("http://127.0.0.1:{CONTROLLER_PORT}")).expect("valid controller URL");
+fn endpoint(controller_port: u16, path: &[&str]) -> Url {
+    let mut url = Url::parse(&format!("http://127.0.0.1:{controller_port}"))
+        .expect("valid controller URL");
     url.path_segments_mut()
         .expect("HTTP URL supports path segments")
         .extend(path);
@@ -215,8 +302,12 @@ mod tests {
 
     #[test]
     fn node_name_cannot_change_the_controller_endpoint() {
-        let url = endpoint(&["providers", "proxies", "jms", "香港/100%?#", "healthcheck"]);
+        let url = endpoint(
+            29090,
+            &["providers", "proxies", "jms", "香港/100%?#", "healthcheck"],
+        );
         assert_eq!(url.host_str(), Some("127.0.0.1"));
+        assert_eq!(url.port(), Some(29090));
         assert_eq!(
             url.path(),
             "/providers/proxies/jms/%E9%A6%99%E6%B8%AF%2F100%25%3F%23/healthcheck"

@@ -1,16 +1,14 @@
 use crate::{
-    agents::{self, Agents},
+    agents::{self, AgentsManager},
     core_manager::CoreManager,
     monitor::Monitor,
 };
-use std::sync::{
-    atomic::{AtomicU8, Ordering},
-    Mutex,
-};
+use serde::Deserialize;
+use std::sync::atomic::{AtomicU8, Ordering};
 use tauri::{
     menu::{Menu, MenuItem, PredefinedMenuItem, Submenu},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-    AppHandle, Manager, Window, WindowEvent,
+    AppHandle, Emitter, Manager, Window, WindowEvent,
 };
 use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
 
@@ -21,6 +19,13 @@ const LAUNCH: &str = "tray-launch:";
 const RUNNING: u8 = 0;
 const STOPPING: u8 = 1;
 const STOPPED: u8 = 2;
+
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ShutdownMode {
+    GracefulCloseAll,
+    ProxyOnly,
+}
 
 #[derive(Default)]
 pub struct Shutdown(AtomicU8);
@@ -64,7 +69,7 @@ pub fn install(app: &AppHandle) -> tauri::Result<()> {
 pub(crate) fn handle_menu(app: &AppHandle, id: &str) {
     match id {
         SHOW => show_window(app),
-        QUIT => quit(app.clone()),
+        QUIT => request_quit(app.clone()),
         _ => {
             if let Some(agent) = id.strip_prefix(LAUNCH) {
                 launch(app.clone(), agent.to_owned());
@@ -104,7 +109,25 @@ pub fn on_window_event(window: &Window, event: &WindowEvent) {
     }
 }
 
-pub fn quit(app: AppHandle) {
+pub fn request_quit(app: AppHandle) {
+    if app.state::<Shutdown>().started() {
+        return;
+    }
+    let running_agents = crate::data_dir(&app)
+        .ok()
+        .map(|dir| app.state::<AgentsManager>().running_summaries(&dir))
+        .unwrap_or_default();
+
+    if !running_agents.is_empty() && app.get_webview_window("main").is_some() {
+        show_window(&app);
+        let _ = app.emit("exit-requested-with-agents", running_agents);
+        return;
+    }
+
+    execute_shutdown(app, ShutdownMode::ProxyOnly);
+}
+
+pub fn execute_shutdown(app: AppHandle, mode: ShutdownMode) {
     if app
         .state::<Shutdown>()
         .0
@@ -115,26 +138,25 @@ pub fn quit(app: AppHandle) {
     }
     app.state::<Monitor>().stop_all();
     tauri::async_runtime::spawn_blocking(move || {
-        let targets = app
-            .state::<Mutex<Agents>>()
-            .lock()
-            .map(|mut agents| std::mem::take(&mut agents.running))
-            .unwrap_or_default();
-        for target in targets.values() {
-            let _ = target.kill();
+        let agents = app.state::<AgentsManager>();
+        if matches!(mode, ShutdownMode::GracefulCloseAll) {
+            agents.stop_all_agents_gracefully();
         }
-        if let Ok(mut agents) = app.state::<Mutex<Agents>>().lock() {
-            agents.stop_host();
-        }
-        if let Ok(mut core) = app.state::<Mutex<CoreManager>>().lock() {
-            let _ = core.stop();
-        }
+        agents.stop_host();
+        let _ = app.state::<CoreManager>().stop();
         app.state::<Shutdown>().0.store(STOPPED, Ordering::Release);
         app.exit(0);
     });
 }
 
-fn show_window(app: &AppHandle) {
+pub fn show_window_on_main_thread(app: &AppHandle) {
+    let ui = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        show_window(&ui);
+    });
+}
+
+pub fn show_window(app: &AppHandle) {
     if app.state::<Shutdown>().started() {
         return;
     }
@@ -150,13 +172,9 @@ fn launch(app: AppHandle, id: String) {
         return;
     }
     tauri::async_runtime::spawn(async move {
-        let result = async {
-            crate::core_start(app.clone()).await?;
-            crate::launch_agent_inner(app.clone(), id)
-                .await
-                .map_err(|err| err.to_string())
-        }
-        .await;
+        let result = crate::launch_agent_inner(app.clone(), id)
+            .await
+            .map_err(|err| err.to_string());
         if let Err(error) = result {
             if !app.state::<Shutdown>().started() {
                 show_window(&app);
@@ -174,19 +192,15 @@ fn available_agents(app: &AppHandle) -> Vec<(String, String, bool)> {
     let Ok(dir) = crate::data_dir(app) else {
         return Vec::new();
     };
-    let state = app.state::<Mutex<Agents>>();
-    let Ok(agents) = state.lock() else {
-        return Vec::new();
-    };
+    let agents_mgr = app.state::<AgentsManager>();
     agents::read(&dir)
         .unwrap_or_default()
         .into_iter()
-        .filter(|item| !item.exe_path.is_empty() || (item.is_uwp && !item.uwp_package_name.is_empty()))
+        .filter(|item| {
+            !item.exe_path.is_empty() || (item.is_uwp && !item.uwp_package_name.is_empty())
+        })
         .map(|item| {
-            let running = agents
-                .running
-                .get(&item.id)
-                .is_some_and(|target| target.is_running());
+            let running = agents_mgr.is_agent_running(&item.id);
             (item.id, item.name, running)
         })
         .collect()

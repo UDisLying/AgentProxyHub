@@ -13,3 +13,13 @@ body {
   color: #172034;
   font-family: "Segoe UI", "Microsoft YaHei UI", sans-serif;
 }
+
+dialog:modal {
+  overscroll-behavior: contain;
+}
+
+dialog::backdrop {
+  overflow: hidden;
+  overscroll-behavior: contain;
+  background: rgb(15 23 42 / 0.45);
+}

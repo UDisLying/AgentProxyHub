@@ -2,68 +2,45 @@
 
 mod agent_detect;
 mod agents;
+mod autostart;
 mod config_gen;
 mod core_manager;
 mod mihomo;
 mod monitor;
 mod proxylane;
+mod settings;
 mod single_instance;
 mod tray;
 mod uwp_helper;
 mod windows_job;
 
-use agents::{AgentConfig, AgentStatus, Agents};
-use core_manager::{CoreManager, CoreStatus};
+use agents::{AgentConfig, AgentStatus, AgentsManager, RunningAgentSummary};
+use core_manager::{CoreManager, CoreStatus, ProxySelfTestResult};
 use mihomo::Nodes;
 use monitor::Monitor;
-use std::{
-    io,
-    path::PathBuf,
-    sync::{Arc, Mutex},
-};
+use serde::Serialize;
+use settings::{SettingsPatch, SettingsPublic};
+use std::{io, path::PathBuf, sync::Arc};
 use tauri::{ipc::Channel, AppHandle, Emitter, Manager, RunEvent};
-use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
+use tauri_plugin_dialog::DialogExt;
 
-async fn with_core<T: Send + 'static>(
-    app: AppHandle,
-    action: impl FnOnce(&mut CoreManager) -> io::Result<T> + Send + 'static,
-) -> Result<T, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let state = app.state::<Mutex<CoreManager>>();
-        let mut core = state.lock().map_err(|err| err.to_string())?;
-        action(&mut core).map_err(|err| err.to_string())
-    })
-    .await
-    .map_err(|err| err.to_string())?
+const UNMANAGED_CONFLICT_PREFIX: &str = "[UNMANAGED_CONFLICT]";
+const TAKEOVER_TIMEOUT_PREFIX: &str = "[TAKEOVER_TIMEOUT]";
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SettingsSaveResult {
+    settings: SettingsPublic,
+    core_status: CoreStatus,
+    port_changed_with_running_agents: usize,
 }
 
-#[tauri::command]
-async fn core_status(app: AppHandle) -> Result<CoreStatus, String> {
-    with_core(app, CoreManager::status).await
-}
-
-#[tauri::command]
-async fn core_start(app: AppHandle) -> Result<CoreStatus, String> {
-    let data_dir = data_dir(&app)?;
-    let lifecycle = app.clone();
-    with_core(app, move |core| {
-        check_running(&lifecycle)?;
-        core.start(&data_dir)
-    })
-    .await
-}
-
-fn data_dir(app: &AppHandle) -> Result<PathBuf, String> {
+pub(crate) fn data_dir(app: &AppHandle) -> Result<PathBuf, String> {
     Ok(app
         .path()
         .data_dir()
         .map_err(|err| err.to_string())?
         .join("AgentProxyHub"))
-}
-
-#[tauri::command]
-async fn core_stop(app: AppHandle) -> Result<(), String> {
-    with_core(app, CoreManager::stop).await
 }
 
 fn check_running(app: &AppHandle) -> io::Result<()> {
@@ -73,18 +50,133 @@ fn check_running(app: &AppHandle) -> io::Result<()> {
     Ok(())
 }
 
+fn make_core_change_notifier(app: AppHandle) -> impl Fn() + Send + Sync + 'static {
+    move || {
+        if let Ok(status) = app.state::<CoreManager>().status() {
+            let _ = app.emit("core-changed", status);
+        }
+    }
+}
+
+#[tauri::command]
+async fn core_status(app: AppHandle) -> Result<CoreStatus, String> {
+    app.state::<CoreManager>()
+        .status()
+        .map_err(|err| err.to_string())
+}
+
+#[tauri::command]
+async fn core_start(app: AppHandle) -> Result<CoreStatus, String> {
+    let dir = data_dir(&app)?;
+    let lifecycle = app.clone();
+    let core = app.state::<CoreManager>().inner().clone();
+    let notifier = make_core_change_notifier(app);
+    tauri::async_runtime::spawn_blocking(move || {
+        check_running(&lifecycle)?;
+        core.start(&dir, notifier)
+    })
+    .await
+    .map_err(|err| err.to_string())?
+    .map_err(|err| err.to_string())
+}
+
+#[tauri::command]
+async fn core_stop(app: AppHandle) -> Result<(), String> {
+    let core = app.state::<CoreManager>().inner().clone();
+    app.state::<Monitor>().reset_tracker();
+    let notify_app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let res = core.stop();
+        if let Ok(status) = core.status() {
+            let _ = notify_app.emit("core-changed", status);
+        }
+        res
+    })
+    .await
+    .map_err(|err| err.to_string())?
+    .map_err(|err| err.to_string())
+}
+
+#[tauri::command]
+async fn test_proxy_chain(app: AppHandle) -> Result<ProxySelfTestResult, String> {
+    let core = app.state::<CoreManager>().inner().clone();
+    tauri::async_runtime::spawn_blocking(move || core.test_proxy_chain())
+        .await
+        .map_err(|err| err.to_string())?
+        .map_err(|err| err.to_string())
+}
+
+#[tauri::command]
+async fn get_settings(app: AppHandle) -> Result<SettingsPublic, String> {
+    let dir = data_dir(&app)?;
+    tauri::async_runtime::spawn_blocking(move || settings::load(&dir).map(|s| s.to_public()))
+        .await
+        .map_err(|err| err.to_string())?
+        .map_err(|err| err.to_string())
+}
+
+#[tauri::command]
+async fn save_settings(app: AppHandle, patch: SettingsPatch) -> Result<SettingsSaveResult, String> {
+    let dir = data_dir(&app)?;
+    let core = app.state::<CoreManager>().inner().clone();
+    let agents_mgr = app.state::<AgentsManager>().inner().clone();
+    let notifier = make_core_change_notifier(app.clone());
+
+    tauri::async_runtime::spawn_blocking(move || -> io::Result<SettingsSaveResult> {
+        check_running(&app)?;
+        settings::validate_mixed_port(patch.mixed_port)?;
+        let (cleaned_rules, _) = settings::clean_and_validate_direct_rules(&patch.direct_rules)?;
+
+        let previous = settings::load(&dir)?;
+        let mut next = previous.clone();
+        next.mixed_port = patch.mixed_port;
+        next.routing_mode = patch.routing_mode;
+        next.direct_rules = cleaned_rules;
+        next.auto_start_core = patch.auto_start_core;
+
+        if previous.auto_start_on_boot != patch.auto_start_on_boot {
+            autostart::set_enabled(patch.auto_start_on_boot)?;
+        }
+        next.auto_start_on_boot = patch.auto_start_on_boot;
+        settings::save(&dir, &next)?;
+
+        let port_changed = previous.mixed_port != next.mixed_port;
+        let running_count = if port_changed {
+            agents_mgr.reconfigure_port(&dir, next.mixed_port)?;
+            agents_mgr.running_summaries(&dir).len()
+        } else {
+            0
+        };
+
+        let core_status = core.apply_settings(&dir, &previous, &next, notifier)?;
+        Ok(SettingsSaveResult {
+            settings: next.to_public(),
+            core_status,
+            port_changed_with_running_agents: running_count,
+        })
+    })
+    .await
+    .map_err(|err| err.to_string())?
+    .map_err(|err| err.to_string())
+}
+
 #[tauri::command]
 async fn start_monitor(
     app: AppHandle,
     id: String,
     events: Channel<monitor::Event>,
 ) -> Result<(), String> {
-    let secret = with_core(app.clone(), |core| {
-        Ok(core.controller()?.secret().to_owned())
-    })
-    .await?;
+    let controller = app
+        .state::<CoreManager>()
+        .controller()
+        .map_err(|err| err.to_string())?;
     check_running(&app).map_err(|err| err.to_string())?;
-    app.state::<Monitor>().start(id, secret, events)
+    app.state::<Monitor>().start(
+        id,
+        controller.controller_port(),
+        controller.secret().to_owned(),
+        events,
+    )
 }
 
 #[tauri::command]
@@ -95,76 +187,93 @@ fn stop_monitor(app: AppHandle, id: String) {
 #[tauri::command]
 async fn has_subscription(app: AppHandle) -> Result<bool, String> {
     let dir = data_dir(&app)?;
-    with_core(app, move |_| {
-        let yaml = config_gen::read(&dir)?;
-        Ok(config_gen::subscription(yaml.as_deref())?.is_some())
+    tauri::async_runtime::spawn_blocking(move || {
+        Ok::<bool, io::Error>(settings::load(&dir)?.subscription_url.is_some())
     })
     .await
+    .map_err(|err| err.to_string())?
+    .map_err(|err| err.to_string())
 }
 
 #[tauri::command]
 async fn save_subscription(app: AppHandle, url: String) -> Result<(), String> {
     let dir = data_dir(&app)?;
-    with_core(app, move |core| core.save_subscription(&dir, &url)).await
+    let core = app.state::<CoreManager>().inner().clone();
+    tauri::async_runtime::spawn_blocking(move || core.save_subscription(&dir, &url))
+        .await
+        .map_err(|err| err.to_string())?
+        .map_err(|err| err.to_string())
 }
 
 #[tauri::command]
 async fn list_nodes(app: AppHandle) -> Result<Nodes, String> {
-    with_core(app, |core| core.controller()?.list()).await
+    let controller = app
+        .state::<CoreManager>()
+        .controller()
+        .map_err(|err| err.to_string())?;
+    tauri::async_runtime::spawn_blocking(move || controller.list())
+        .await
+        .map_err(|err| err.to_string())?
+        .map_err(|err| err.to_string())
 }
 
 #[tauri::command]
 async fn update_jms(app: AppHandle) -> Result<Nodes, String> {
-    with_core(app, |core| {
-        let controller = core.controller()?;
+    let dir = data_dir(&app)?;
+    let controller = app
+        .state::<CoreManager>()
+        .controller()
+        .map_err(|err| err.to_string())?;
+    tauri::async_runtime::spawn_blocking(move || {
         controller.update_provider()?;
+        if let Ok(cfg) = settings::load(&dir) {
+            controller.restore_selection(cfg.selected_node.as_deref());
+        }
         controller.list()
     })
     .await
+    .map_err(|err| err.to_string())?
+    .map_err(|err| err.to_string())
 }
 
 #[tauri::command]
 async fn select_node(app: AppHandle, name: String) -> Result<Nodes, String> {
-    with_core(app, move |core| {
-        let controller = core.controller()?;
-        controller.select(&name)?;
-        controller.list()
-    })
-    .await
+    let dir = data_dir(&app)?;
+    let core = app.state::<CoreManager>().inner().clone();
+    tauri::async_runtime::spawn_blocking(move || core.select_and_persist_node(&dir, &name))
+        .await
+        .map_err(|err| err.to_string())?
+        .map_err(|err| err.to_string())
 }
 
 #[tauri::command]
 async fn measure_node(app: AppHandle, name: String) -> Result<Option<u16>, String> {
-    let controller = with_core(app, CoreManager::controller).await?;
+    let controller = app
+        .state::<CoreManager>()
+        .controller()
+        .map_err(|err| err.to_string())?;
     tauri::async_runtime::spawn_blocking(move || controller.delay(&name))
         .await
         .map_err(|err| err.to_string())?
         .map_err(|err| err.to_string())
 }
 
-async fn with_agents<T: Send + 'static>(
-    app: AppHandle,
-    action: impl FnOnce(&mut Agents) -> io::Result<T> + Send + 'static,
-) -> Result<T, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let state = app.state::<Mutex<Agents>>();
-        let mut agents = state.lock().map_err(|err| err.to_string())?;
-        action(&mut agents).map_err(|err| err.to_string())
-    })
-    .await
-    .map_err(|err| err.to_string())?
-}
-
 #[tauri::command]
 async fn get_agents(app: AppHandle) -> Result<Vec<AgentConfig>, String> {
     let dir = data_dir(&app)?;
-    with_agents(app, move |_| agents::read(&dir)).await
+    tauri::async_runtime::spawn_blocking(move || agents::read(&dir))
+        .await
+        .map_err(|err| err.to_string())?
+        .map_err(|err| err.to_string())
 }
 
 #[tauri::command]
 async fn save_agent(app: AppHandle, agent: AgentConfig) -> Result<(), String> {
     let dir = data_dir(&app)?;
-    with_agents(app.clone(), move |_| agents::save(&dir, agent)).await?;
+    tauri::async_runtime::spawn_blocking(move || agents::save(&dir, agent))
+        .await
+        .map_err(|err| err.to_string())?
+        .map_err(|err| err.to_string())?;
     tray::refresh(&app);
     Ok(())
 }
@@ -172,14 +281,34 @@ async fn save_agent(app: AppHandle, agent: AgentConfig) -> Result<(), String> {
 #[tauri::command]
 async fn delete_agent(app: AppHandle, id: String) -> Result<(), String> {
     let dir = data_dir(&app)?;
-    with_agents(app.clone(), move |agents| agents.remove(&dir, &id)).await?;
+    let agents_mgr = app.state::<AgentsManager>().inner().clone();
+    tauri::async_runtime::spawn_blocking(move || agents_mgr.remove(&dir, &id))
+        .await
+        .map_err(|err| err.to_string())?
+        .map_err(|err| err.to_string())?;
     tray::refresh(&app);
     Ok(())
 }
 
 #[tauri::command]
 async fn get_running_agents(app: AppHandle) -> Result<Vec<AgentStatus>, String> {
-    with_agents(app, |agents| Ok(agents.statuses())).await
+    let agents_mgr = app.state::<AgentsManager>().inner().clone();
+    let app_clone = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let monitor = app_clone.state::<Monitor>();
+        agents_mgr.statuses(Some(monitor.inner()))
+    })
+    .await
+    .map_err(|err| err.to_string())
+}
+
+#[tauri::command]
+async fn get_running_agent_summaries(app: AppHandle) -> Result<Vec<RunningAgentSummary>, String> {
+    let dir = data_dir(&app)?;
+    let agents_mgr = app.state::<AgentsManager>().inner().clone();
+    tauri::async_runtime::spawn_blocking(move || agents_mgr.running_summaries(&dir))
+        .await
+        .map_err(|err| err.to_string())
 }
 
 #[tauri::command]
@@ -201,83 +330,147 @@ async fn pick_agent_exe(app: AppHandle) -> Result<Option<String>, String> {
     .map_err(|err| err.to_string())?
 }
 
-pub(crate) async fn launch_agent_inner(app: AppHandle, id: String) -> Result<u32, io::Error> {
-    with_core(app.clone(), |core| core.controller().map(|_| ()))
-        .await
-        .map_err(io::Error::other)?;
-    let dir = data_dir(&app).map_err(io::Error::other)?;
-    let state_app = app.clone();
-    let event_app = app.clone();
-    let agent_id = id.clone();
-    let pid = tauri::async_runtime::spawn_blocking(move || {
-        let state = state_app.state::<Mutex<Agents>>();
-        let mut agents = state.lock().map_err(|err| io::Error::other(err.to_string()))?;
-        check_running(&event_app)?;
-        let target = agents.start(&dir, &id)?;
-        let pid = target.pid();
-        let watch = target.clone();
-        let watch_id = id.clone();
-        let watcher = std::thread::Builder::new()
-            .name(format!("agent-{pid}"))
-            .spawn(move || {
-                watch.wait_for_exit();
-                let state = event_app.state::<Mutex<Agents>>();
-                if let Ok(mut agents) = state.lock() {
-                    let current = agents
-                        .running
-                        .get(&watch_id)
-                        .is_some_and(|target| Arc::ptr_eq(target, &watch));
-                    if current {
-                        agents.running.remove(&watch_id);
-                    }
-                }
-                let _ = event_app.emit("agent-exited", AgentStatus { id: watch_id, pid });
-                tray::refresh(&event_app);
-            });
-        if let Err(err) = watcher {
-            agents.running.remove(&id);
-            let _ = target.kill();
-            return Err(err);
+async fn ensure_core_running_for_agent(app: &AppHandle) -> io::Result<u16> {
+    let dir = data_dir(app).map_err(io::Error::other)?;
+    let core = app.state::<CoreManager>().inner().clone();
+    if let Ok(status) = core.status() {
+        if status.running {
+            return Ok(status.mixed_port);
         }
-        Ok(pid)
+    }
+    let lifecycle = app.clone();
+    let notifier = make_core_change_notifier(app.clone());
+    let started = tauri::async_runtime::spawn_blocking(move || {
+        check_running(&lifecycle)?;
+        core.start(&dir, notifier)
     })
     .await
     .map_err(|err| io::Error::other(err.to_string()))??;
-    let _ = app.emit("agent-started", AgentStatus { id: agent_id, pid });
+    Ok(started.mixed_port)
+}
+
+fn spawn_agent_exit_watcher(
+    app: AppHandle,
+    agents_mgr: AgentsManager,
+    id: String,
+    target: Arc<proxylane::AgentProcess>,
+) -> io::Result<u32> {
+    let pid = target.pid();
+    let watch = target.clone();
+    let watch_id = id.clone();
+    let event_app = app.clone();
+    let mgr_clone = agents_mgr.clone();
+
+    let watcher = std::thread::Builder::new()
+        .name(format!("agent-{pid}"))
+        .spawn(move || {
+            watch.wait_for_exit();
+            let final_pid = watch.pid();
+            mgr_clone.remove_if_same(&watch_id, &watch);
+            let _ = event_app.emit(
+                "agent-exited",
+                AgentStatus {
+                    id: watch_id,
+                    pid: final_pid,
+                    active_connections: 0,
+                    total_connections: 0,
+                },
+            );
+            tray::refresh(&event_app);
+        });
+
+    if let Err(err) = watcher {
+        agents_mgr.remove_if_same(&id, &target);
+        let _ = target.stop_gracefully();
+        return Err(err);
+    }
+
+    let _ = app.emit(
+        "agent-started",
+        AgentStatus {
+            id,
+            pid,
+            active_connections: 0,
+            total_connections: 0,
+        },
+    );
     tray::refresh(&app);
     Ok(pid)
 }
 
+pub(crate) async fn launch_agent_inner(app: AppHandle, id: String) -> Result<u32, io::Error> {
+    let mixed_port = ensure_core_running_for_agent(&app).await?;
+    let dir = data_dir(&app).map_err(io::Error::other)?;
+    let agents_mgr = app.state::<AgentsManager>().inner().clone();
+    let lifecycle = app.clone();
+    let launch_id = id.clone();
+    let mgr_for_spawn = agents_mgr.clone();
+
+    let target = tauri::async_runtime::spawn_blocking(move || {
+        check_running(&lifecycle)?;
+        mgr_for_spawn.start(&dir, &launch_id, mixed_port)
+    })
+    .await
+    .map_err(|err| io::Error::other(err.to_string()))??;
+
+    spawn_agent_exit_watcher(app, agents_mgr, id, target)
+}
+
 #[tauri::command]
 async fn launch_agent(app: AppHandle, id: String) -> Result<u32, String> {
-    match launch_agent_inner(app.clone(), id).await {
+    let already_managed = app.state::<AgentsManager>().is_agent_running(&id);
+    match launch_agent_inner(app, id).await {
         Ok(pid) => Ok(pid),
         Err(err) => {
-            let message = err.to_string();
-            if err.kind() == io::ErrorKind::AlreadyExists && !app.state::<tray::Shutdown>().started()
-            {
-                app.dialog()
-                    .message(message.clone())
-                    .title("应用已在运行")
-                    .kind(MessageDialogKind::Warning)
-                    .show(|_| {});
+            if err.kind() == io::ErrorKind::AlreadyExists && !already_managed {
+                Err(format!("{UNMANAGED_CONFLICT_PREFIX}{err}"))
+            } else {
+                Err(err.to_string())
             }
-            Err(message)
         }
     }
 }
 
 #[tauri::command]
-async fn kill_agent(app: AppHandle, pid: u32) -> Result<(), String> {
-    with_agents(app, move |agents| {
-        let process = agents
-            .running
-            .values()
-            .find(|target| target.pid() == pid && target.is_running())
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "找不到正在托管的 Agent。"))?;
-        process.kill()
+async fn relaunch_agent_takeover(app: AppHandle, id: String, force: bool) -> Result<u32, String> {
+    let mixed_port = ensure_core_running_for_agent(&app)
+        .await
+        .map_err(|err| err.to_string())?;
+    let dir = data_dir(&app)?;
+    let agents_mgr = app.state::<AgentsManager>().inner().clone();
+    let lifecycle = app.clone();
+    let launch_id = id.clone();
+    let mgr_for_spawn = agents_mgr.clone();
+
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        check_running(&lifecycle)?;
+        mgr_for_spawn.takeover_and_start(&dir, &launch_id, mixed_port, force)
     })
     .await
+    .map_err(|err| err.to_string())?;
+
+    match result {
+        Ok(target) => spawn_agent_exit_watcher(app, agents_mgr, id, target)
+            .map_err(|err| err.to_string()),
+        Err(err) if err.kind() == io::ErrorKind::TimedOut && !force => {
+            Err(format!("{TAKEOVER_TIMEOUT_PREFIX}{err}"))
+        }
+        Err(err) => Err(err.to_string()),
+    }
+}
+
+#[tauri::command]
+async fn kill_agent(app: AppHandle, pid: u32) -> Result<(), String> {
+    let agents_mgr = app.state::<AgentsManager>().inner().clone();
+    tauri::async_runtime::spawn_blocking(move || agents_mgr.stop_by_pid(pid))
+        .await
+        .map_err(|err| err.to_string())?
+        .map_err(|err| err.to_string())
+}
+
+#[tauri::command]
+fn confirm_app_exit(app: AppHandle, mode: tray::ShutdownMode) {
+    tray::execute_shutdown(app, mode);
 }
 
 #[tauri::command]
@@ -303,20 +496,26 @@ async fn list_uwp_apps() -> Result<Vec<uwp_helper::InstalledUwpApp>, String> {
 }
 
 pub fn run() {
-    let mut args = std::env::args_os().skip(1);
-    if args.next().as_deref() == Some(std::ffi::OsStr::new(windows_job::STOP_HELPER)) {
-        let result = args
-            .next()
+    let raw_args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    if raw_args.first().map(std::ffi::OsString::as_os_str)
+        == Some(std::ffi::OsStr::new(windows_job::STOP_HELPER))
+    {
+        let result = raw_args
+            .get(1)
             .and_then(|arg| arg.to_str()?.parse::<u32>().ok())
             .filter(|pid| *pid != 0 && *pid != u32::MAX)
             .is_some_and(|pid| windows_job::send_break(pid).is_ok());
         std::process::exit(if result { 0 } else { 1 });
     }
 
-    let _single_instance = match single_instance::SingleInstanceGuard::acquire() {
+    let start_minimized = raw_args
+        .iter()
+        .any(|arg| arg == std::ffi::OsStr::new(autostart::MINIMIZED_ARG));
+
+    let single_instance = match single_instance::SingleInstanceGuard::acquire() {
         Ok(Some(guard)) => guard,
         Ok(None) => {
-            single_instance::notify_already_running();
+            single_instance::notify_or_activate_existing();
             return;
         }
         Err(err) => {
@@ -327,12 +526,41 @@ pub fn run() {
 
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
-        .manage(Mutex::new(CoreManager::default()))
-        .manage(Mutex::new(Agents::default()))
+        .manage(CoreManager::default())
+        .manage(AgentsManager::default())
         .manage(Monitor::default())
         .manage(tray::Shutdown::default())
-        .setup(|app| {
-            tray::install(app.handle())?;
+        .setup(move |app| {
+            let handle = app.handle().clone();
+            tray::install(&handle)?;
+
+            let wakeup_handle = handle.clone();
+            single_instance.spawn_activation_listener(move || {
+                tray::show_window_on_main_thread(&wakeup_handle);
+            });
+            // Keep `single_instance` guard alive for the lifetime of the Tauri process.
+            std::mem::forget(single_instance);
+
+            if start_minimized {
+                if let Some(window) = app.get_webview_window("main") {
+                    let _ = window.hide();
+                }
+            }
+
+            if let Ok(dir) = data_dir(&handle) {
+                let core = handle.state::<CoreManager>().inner().clone();
+                core.sync_cached_port(&dir);
+                if settings::load(&dir)
+                    .map(|s| s.auto_start_core)
+                    .unwrap_or(false)
+                {
+                    let boot_app = handle.clone();
+                    tauri::async_runtime::spawn_blocking(move || {
+                        let notifier = make_core_change_notifier(boot_app);
+                        let _ = core.start(&dir, notifier);
+                    });
+                }
+            }
             Ok(())
         })
         .on_window_event(tray::on_window_event)
@@ -340,6 +568,9 @@ pub fn run() {
             core_status,
             core_start,
             core_stop,
+            test_proxy_chain,
+            get_settings,
+            save_settings,
             start_monitor,
             stop_monitor,
             has_subscription,
@@ -352,9 +583,12 @@ pub fn run() {
             save_agent,
             delete_agent,
             get_running_agents,
+            get_running_agent_summaries,
             pick_agent_exe,
             launch_agent,
+            relaunch_agent_takeover,
             kill_agent,
+            confirm_app_exit,
             fix_uwp_loopback,
             detect_agents,
             list_uwp_apps,
@@ -365,7 +599,7 @@ pub fn run() {
             if let RunEvent::ExitRequested { api, .. } = event {
                 if !app.state::<tray::Shutdown>().finished() {
                     api.prevent_exit();
-                    tray::quit(app.clone());
+                    tray::request_quit(app.clone());
                 }
             }
         });

@@ -45,6 +45,7 @@ pub struct InstalledUwpApp {
     pub display_name: String,
     pub package_family_name: String,
     pub package_full_name: String,
+    pub aumid: String,
     pub install_location: String,
     pub executable_path: String,
     pub alias_path: Option<String>,
@@ -54,6 +55,7 @@ pub struct InstalledUwpApp {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ResolvedAppExecAlias {
     pub package_family_name: String,
+    pub aumid: String,
     pub executable_path: PathBuf,
 }
 
@@ -85,6 +87,25 @@ pub fn validate_package(package: &str) -> io::Result<()> {
         io::ErrorKind::InvalidInput,
         "请输入有效的包系列名称（PackageFamilyName）。",
     ))
+}
+
+pub fn validate_aumid(aumid: &str) -> io::Result<()> {
+    let valid = aumid.split_once('!').is_some_and(|(family, app_id)| {
+        validate_package(family).is_ok()
+            && !app_id.is_empty()
+            && app_id.len() <= 64
+            && app_id
+                .bytes()
+                .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, b'.' | b'-' | b'_'))
+    });
+    if valid {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "无效的 UWP 应用用户模型 ID（AUMID）。",
+        ))
+    }
 }
 
 pub fn is_app_exec_alias(path: &Path) -> bool {
@@ -165,12 +186,19 @@ fn parse_app_exec_link_buffer(data: &[u8]) -> Option<ResolvedAppExecAlias> {
         return None;
     }
     let package_family_name = strings[0].clone();
+    let raw_aumid = strings[1].clone();
     let executable_path = PathBuf::from(&strings[2]);
     if validate_package(&package_family_name).is_err() || !executable_path.is_absolute() {
         return None;
     }
+    let aumid = if validate_aumid(&raw_aumid).is_ok() {
+        raw_aumid
+    } else {
+        String::new()
+    };
     Some(ResolvedAppExecAlias {
         package_family_name,
+        aumid,
         executable_path,
     })
 }
@@ -181,7 +209,8 @@ pub fn list_installed_packages() -> Vec<InstalledUwpApp> {
         .chain([0])
         .collect();
     let mut root: HKEY = null_mut();
-    let status = unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_READ, &mut root) };
+    let status =
+        unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_READ, &mut root) };
     if status != ERROR_SUCCESS {
         return Vec::new();
     }
@@ -250,6 +279,19 @@ pub fn list_installed_packages() -> Vec<InstalledUwpApp> {
             None
         });
 
+        let aumid = alias_path
+            .as_deref()
+            .and_then(resolve_app_exec_alias)
+            .map(|resolved| resolved.aumid)
+            .filter(|id| !id.is_empty())
+            .or_else(|| {
+                parsed.app_id.and_then(|app_id| {
+                    let candidate = format!("{family_name}!{app_id}");
+                    validate_aumid(&candidate).ok().map(|()| candidate)
+                })
+            })
+            .unwrap_or_default();
+
         let reg_display = read_reg_string(root.0, &full_name, "DisplayName")
             .filter(|name| is_usable_display_name(name));
         let display_name = parsed
@@ -273,6 +315,7 @@ pub fn list_installed_packages() -> Vec<InstalledUwpApp> {
             display_name,
             package_family_name: family_name.clone(),
             package_full_name: full_name,
+            aumid,
             install_location: install_root,
             executable_path: executable_path.to_string_lossy().into_owned(),
             alias_path: alias_path.map(|path| path.to_string_lossy().into_owned()),
@@ -362,13 +405,12 @@ fn parse_package_full_name(full_name: &str) -> Option<(String, Vec<u64>)> {
 
 fn is_usable_display_name(name: &str) -> bool {
     let trimmed = name.trim();
-    !trimmed.is_empty()
-        && !trimmed.starts_with("ms-resource:")
-        && !trimmed.starts_with("@{")
+    !trimmed.is_empty() && !trimmed.starts_with("ms-resource:") && !trimmed.starts_with("@{")
 }
 
 #[derive(Debug, PartialEq, Eq)]
 struct ManifestApp {
+    app_id: Option<String>,
     executable: String,
     display_name: Option<String>,
     alias: Option<String>,
@@ -407,11 +449,13 @@ fn parse_appx_manifest(xml: &str) -> Option<ManifestApp> {
         let Some(executable) = extract_xml_attr(open_attrs, "Executable") else {
             continue;
         };
+        let app_id = extract_xml_attr(open_attrs, "Id");
         let hidden = extract_xml_attr(body, "AppListEntry")
             .is_some_and(|val| val.eq_ignore_ascii_case("none"));
         let display_name = extract_tag_attr(body, "VisualElements", "DisplayName");
         let alias = extract_tag_attr(body, "ExecutionAlias", "Alias");
         let candidate = ManifestApp {
+            app_id,
             executable,
             display_name,
             alias,
@@ -534,8 +578,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn accepts_family_names_only() {
+    fn accepts_family_names_and_aumids() {
         assert!(validate_package("OpenAI.Codex_2p2nqsd0c76g0").is_ok());
+        assert!(validate_aumid("OpenAI.Codex_2p2nqsd0c76g0!App").is_ok());
         for invalid in [
             "",
             "*",
@@ -544,6 +589,8 @@ mod tests {
         ] {
             assert!(validate_package(invalid).is_err());
         }
+        assert!(validate_aumid("OpenAI.Codex_2p2nqsd0c76g0").is_err());
+        assert!(validate_aumid("OpenAI.Codex_2p2nqsd0c76g0!App bad").is_err());
     }
 
     #[test]
@@ -555,7 +602,7 @@ mod tests {
     }
 
     #[test]
-    fn parses_codex_appx_manifest_primary_app_and_alias() {
+    fn parses_codex_appx_manifest_primary_app_id_and_alias() {
         let xml = r#"
         <Applications>
           <Application Id="Hidden" Executable="app/hidden.exe">
@@ -574,13 +621,14 @@ mod tests {
         </Applications>
         "#;
         let parsed = parse_appx_manifest(xml).unwrap();
+        assert_eq!(parsed.app_id.as_deref(), Some("App"));
         assert_eq!(parsed.executable, "app/ChatGPT.exe");
         assert_eq!(parsed.display_name.as_deref(), Some("ChatGPT"));
         assert_eq!(parsed.alias.as_deref(), Some("chatgpt-desktop.exe"));
     }
 
     #[test]
-    fn parses_app_exec_link_reparse_buffer() {
+    fn parses_app_exec_link_reparse_buffer_with_aumid() {
         let mut payload = Vec::new();
         payload.extend_from_slice(&3u32.to_le_bytes());
         for text in [
@@ -601,6 +649,7 @@ mod tests {
 
         let resolved = parse_app_exec_link_buffer(&buffer).unwrap();
         assert_eq!(resolved.package_family_name, "OpenAI.Codex_2p2nqsd0c76g0");
+        assert_eq!(resolved.aumid, "OpenAI.Codex_2p2nqsd0c76g0!App");
         assert_eq!(
             resolved.executable_path,
             PathBuf::from(

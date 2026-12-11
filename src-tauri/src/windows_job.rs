@@ -1,4 +1,5 @@
 use std::{
+    collections::HashSet,
     env,
     ffi::{OsStr, OsString},
     io,
@@ -14,7 +15,7 @@ use std::{
     time::Duration,
 };
 use windows_sys::Win32::{
-    Foundation::{HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT},
+    Foundation::{HANDLE, HWND, LPARAM, WAIT_OBJECT_0, WAIT_TIMEOUT},
     System::{
         Console::{
             AttachConsole, GenerateConsoleCtrlEvent, SetConsoleCtrlHandler, CTRL_BREAK_EVENT,
@@ -22,15 +23,20 @@ use windows_sys::Win32::{
         JobObjects::{
             CreateJobObjectW, IsProcessInJob, JobObjectExtendedLimitInformation,
             SetInformationJobObject, TerminateJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK,
         },
         Threading::{
             CreateProcessW, DeleteProcThreadAttributeList, GetExitCodeProcess,
             InitializeProcThreadAttributeList, UpdateProcThreadAttribute, WaitForSingleObject,
             CREATE_NEW_CONSOLE, CREATE_UNICODE_ENVIRONMENT, DETACHED_PROCESS,
-            EXTENDED_STARTUPINFO_PRESENT, LPPROC_THREAD_ATTRIBUTE_LIST, PROCESS_INFORMATION,
-            PROC_THREAD_ATTRIBUTE_JOB_LIST, STARTF_USESHOWWINDOW, STARTUPINFOEXW,
+            EXTENDED_STARTUPINFO_PRESENT, INFINITE, LPPROC_THREAD_ATTRIBUTE_LIST,
+            PROCESS_INFORMATION, PROC_THREAD_ATTRIBUTE_JOB_LIST, STARTF_USESHOWWINDOW,
+            STARTUPINFOEXW,
         },
+    },
+    UI::WindowsAndMessaging::{
+        EnumWindows, GetClassNameW, GetWindow, GetWindowThreadProcessId, PostMessageW, GW_OWNER,
+        WM_CLOSE,
     },
 };
 
@@ -78,10 +84,14 @@ impl JobProcess {
             binary,
             &args,
             CREATE_NEW_CONSOLE | CREATE_UNICODE_ENVIRONMENT,
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
             environment.as_ptr().cast(),
         )
     }
 
+    /// Spawns the shared ProxyLane host inside a job that cleans up `ProxyLane64.exe` if
+    /// AgentProxyHub crashes, while allowing spawned user IDEs/browsers to silently break away
+    /// so an accidental manager crash never kills unsaved user work.
     pub fn spawn_agent_launcher(
         binary: &Path,
         arguments: &[OsString],
@@ -93,6 +103,7 @@ impl JobProcess {
             binary,
             arguments,
             CREATE_UNICODE_ENVIRONMENT,
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK,
             environment.as_ptr().cast(),
         )
     }
@@ -101,6 +112,7 @@ impl JobProcess {
         binary: &Path,
         arguments: &[OsString],
         flags: u32,
+        job_limit_flags: u32,
         environment: *const std::ffi::c_void,
     ) -> io::Result<Self> {
         let application: Vec<_> = binary.as_os_str().encode_wide().chain([0]).collect();
@@ -113,7 +125,7 @@ impl JobProcess {
             }
             let job = OwnedHandle::from_raw_handle(job);
             let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-            limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            limits.BasicLimitInformation.LimitFlags = job_limit_flags;
             win32(SetInformationJobObject(
                 job.as_raw_handle(),
                 JobObjectExtendedLimitInformation,
@@ -181,12 +193,20 @@ impl JobProcess {
         }
     }
 
+    pub fn wait_infinite(&self) -> io::Result<()> {
+        match unsafe { WaitForSingleObject(self.process.as_raw_handle(), INFINITE) } {
+            WAIT_OBJECT_0 => Ok(()),
+            _ => Err(io::Error::last_os_error()),
+        }
+    }
+
     pub fn exit_code(&self) -> io::Result<u32> {
         let mut code = 0;
         win32(unsafe { GetExitCodeProcess(self.process.as_raw_handle(), &mut code) })?;
         Ok(code)
     }
 
+    #[allow(dead_code)]
     pub fn contains(&self, process: &OwnedHandle) -> io::Result<bool> {
         let mut member = 0;
         win32(unsafe {
@@ -222,6 +242,49 @@ impl JobProcess {
             "等待 mihomo 退出超时。",
         ))
     }
+}
+
+struct CloseContext<'a> {
+    pids: &'a HashSet<u32>,
+    posted: usize,
+}
+
+unsafe extern "system" fn enum_close_windows(hwnd: HWND, lparam: LPARAM) -> i32 {
+    let ctx = unsafe { &mut *(lparam as *mut CloseContext<'_>) };
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+    if pid == 0 || !ctx.pids.contains(&pid) {
+        return 1;
+    }
+    if !unsafe { GetWindow(hwnd, GW_OWNER) }.is_null() {
+        return 1;
+    }
+    let mut class_buf = [0u16; 64];
+    let len = unsafe { GetClassNameW(hwnd, class_buf.as_mut_ptr(), class_buf.len() as i32) };
+    if len > 0 {
+        let class_name = String::from_utf16_lossy(&class_buf[..len as usize]);
+        if matches!(class_name.as_str(), "IME" | "MSCTFIME UI") {
+            return 1;
+        }
+    }
+    if unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) } != 0 {
+        ctx.posted += 1;
+    }
+    1
+}
+
+/// Posts `WM_CLOSE` to top-level unowned windows belonging to `pids` so GUI applications
+/// can flush state or prompt before exit. Returns how many windows received `WM_CLOSE`.
+pub fn request_graceful_close_pids(pids: &HashSet<u32>) -> usize {
+    if pids.is_empty() {
+        return 0;
+    }
+    let mut ctx = CloseContext { pids, posted: 0 };
+    let ptr = (&mut ctx as *mut CloseContext<'_>) as LPARAM;
+    unsafe {
+        let _ = EnumWindows(Some(enum_close_windows), ptr);
+    }
+    ctx.posted
 }
 
 fn command_line(binary: &OsStr, arguments: &[OsString]) -> io::Result<Vec<u16>> {
@@ -355,7 +418,8 @@ mod tests {
             ),
             (OsString::from("no_proxy"), OsString::from("example.local")),
         ];
-        let block = build_agent_environment(base, "http://127.0.0.1:10818", "localhost,127.0.0.1,::1");
+        let block =
+            build_agent_environment(base, "http://127.0.0.1:10818", "localhost,127.0.0.1,::1");
         let entries = decode_block(&block);
         assert_eq!(
             entries,

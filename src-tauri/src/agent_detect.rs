@@ -3,7 +3,7 @@ use serde::Serialize;
 use std::{
     env, fs,
     path::{Path, PathBuf},
-    ptr::{null_mut},
+    ptr::null_mut,
 };
 use windows_sys::Win32::{
     Foundation::{ERROR_NO_MORE_ITEMS, ERROR_SUCCESS},
@@ -23,6 +23,8 @@ pub struct DetectedAgent {
     pub proxy_children: bool,
     pub is_uwp: bool,
     pub uwp_package_name: String,
+    pub uwp_aumid: String,
+    pub isolated_profile: Option<bool>,
     pub source: String,
 }
 
@@ -92,6 +94,8 @@ fn detect_codex_desktop(uwp_apps: &[InstalledUwpApp]) -> Option<DetectedAgent> {
         proxy_children: true,
         is_uwp: true,
         uwp_package_name: app.package_family_name.clone(),
+        uwp_aumid: app.aumid.clone(),
+        isolated_profile: None,
         source: "Microsoft Store (UWP)".into(),
     })
 }
@@ -116,6 +120,8 @@ fn detect_antigravity() -> Option<DetectedAgent> {
         proxy_children: true,
         is_uwp: false,
         uwp_package_name: String::new(),
+        uwp_aumid: String::new(),
+        isolated_profile: None,
         source: "本地安装".into(),
     })
 }
@@ -132,6 +138,8 @@ fn detect_claude_desktop(uwp_apps: &[InstalledUwpApp]) -> Option<DetectedAgent> 
             proxy_children: true,
             is_uwp: true,
             uwp_package_name: app.package_family_name.clone(),
+            uwp_aumid: app.aumid.clone(),
+            isolated_profile: None,
             source: "Microsoft Store (UWP)".into(),
         });
     }
@@ -157,6 +165,8 @@ fn detect_claude_desktop(uwp_apps: &[InstalledUwpApp]) -> Option<DetectedAgent> 
         proxy_children: true,
         is_uwp: false,
         uwp_package_name: String::new(),
+        uwp_aumid: String::new(),
+        isolated_profile: None,
         source: "本地安装".into(),
     })
 }
@@ -175,6 +185,8 @@ fn detect_claude_code() -> Option<DetectedAgent> {
         proxy_children: true,
         is_uwp: false,
         uwp_package_name: String::new(),
+        uwp_aumid: String::new(),
+        isolated_profile: None,
         source: "CLI".into(),
     })
 }
@@ -193,6 +205,8 @@ fn detect_codex_cli() -> Option<DetectedAgent> {
         proxy_children: true,
         is_uwp: false,
         uwp_package_name: String::new(),
+        uwp_aumid: String::new(),
+        isolated_profile: None,
         source: "CLI".into(),
     })
 }
@@ -216,6 +230,8 @@ fn detect_cursor() -> Option<DetectedAgent> {
         proxy_children: true,
         is_uwp: false,
         uwp_package_name: String::new(),
+        uwp_aumid: String::new(),
+        isolated_profile: None,
         source: "本地安装".into(),
     })
 }
@@ -238,6 +254,8 @@ fn detect_windsurf() -> Option<DetectedAgent> {
         proxy_children: true,
         is_uwp: false,
         uwp_package_name: String::new(),
+        uwp_aumid: String::new(),
+        isolated_profile: None,
         source: "本地安装".into(),
     })
 }
@@ -262,6 +280,8 @@ fn detect_trae() -> Option<DetectedAgent> {
         proxy_children: true,
         is_uwp: false,
         uwp_package_name: String::new(),
+        uwp_aumid: String::new(),
+        isolated_profile: None,
         source: "本地安装".into(),
     })
 }
@@ -284,6 +304,8 @@ fn detect_kiro() -> Option<DetectedAgent> {
         proxy_children: true,
         is_uwp: false,
         uwp_package_name: String::new(),
+        uwp_aumid: String::new(),
+        isolated_profile: None,
         source: "本地安装".into(),
     })
 }
@@ -298,6 +320,8 @@ fn detect_chatgpt_desktop(uwp_apps: &[InstalledUwpApp]) -> Option<DetectedAgent>
         proxy_children: true,
         is_uwp: true,
         uwp_package_name: app.package_family_name.clone(),
+        uwp_aumid: app.aumid.clone(),
+        isolated_profile: None,
         source: "Microsoft Store (UWP)".into(),
     })
 }
@@ -319,6 +343,8 @@ fn detect_gemini_desktop() -> Option<DetectedAgent> {
         proxy_children: true,
         is_uwp: false,
         uwp_package_name: String::new(),
+        uwp_aumid: String::new(),
+        isolated_profile: None,
         source: "本地安装".into(),
     })
 }
@@ -328,6 +354,33 @@ pub(crate) fn resolve_gemini_launcher(path: &Path) -> Option<PathBuf> {
     resolve_gemini_in(&root, path)
 }
 
+pub(crate) fn resolve_squirrel_versioned_exe(path: &Path) -> Option<PathBuf> {
+    let exe_name = path.file_name()?.to_str()?;
+    let base_dir = path.parent()?;
+    if base_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.starts_with("app-"))
+    {
+        return None;
+    }
+    find_latest_app_subdir_exe(base_dir, exe_name)
+}
+
+fn find_latest_app_subdir_exe(root: &Path, exe_name: &str) -> Option<PathBuf> {
+    fs::read_dir(root)
+        .ok()?
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let dir = entry.path();
+            let version = squirrel_version(&dir)?;
+            let executable = dir.join(exe_name);
+            is_exe(&executable).then_some((version, executable))
+        })
+        .max()
+        .map(|(_, executable)| executable)
+}
+
 fn resolve_gemini_in(root: &Path, path: &Path) -> Option<PathBuf> {
     let launcher = root.join("Gemini.exe");
     let app_dir = path.parent()?;
@@ -335,26 +388,16 @@ fn resolve_gemini_in(root: &Path, path: &Path) -> Option<PathBuf> {
         && app_dir
             .parent()
             .is_some_and(|parent| parent.as_os_str().eq_ignore_ascii_case(root.as_os_str()))
-        && gemini_version(app_dir).is_some()
+        && squirrel_version(app_dir).is_some()
         && path.file_name()?.eq_ignore_ascii_case("Gemini.exe");
     if !launcher.as_os_str().eq_ignore_ascii_case(path.as_os_str()) && !is_stale_version {
         return None;
     }
 
-    fs::read_dir(root)
-        .ok()?
-        .filter_map(Result::ok)
-        .filter_map(|entry| {
-            let dir = entry.path();
-            let version = gemini_version(&dir)?;
-            let executable = dir.join("Gemini.exe");
-            is_exe(&executable).then_some((version, executable))
-        })
-        .max()
-        .map(|(_, executable)| executable)
+    find_latest_app_subdir_exe(root, "Gemini.exe")
 }
 
-fn gemini_version(dir: &Path) -> Option<Vec<u32>> {
+fn squirrel_version(dir: &Path) -> Option<Vec<u32>> {
     dir.file_name()?
         .to_str()?
         .strip_prefix("app-")?
@@ -384,6 +427,8 @@ fn detect_chrome() -> Option<DetectedAgent> {
         proxy_children: true,
         is_uwp: false,
         uwp_package_name: String::new(),
+        uwp_aumid: String::new(),
+        isolated_profile: Some(true),
         source: "本地安装".into(),
     })
 }
@@ -400,7 +445,7 @@ fn find_uwp_by_prefix<'a>(
     })
 }
 
-fn env_path(name: &str) -> Option<PathBuf> {
+pub(crate) fn env_path(name: &str) -> Option<PathBuf> {
     env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from)
 }
 
@@ -409,31 +454,14 @@ fn find_first_existing(candidates: &[PathBuf]) -> Option<PathBuf> {
 }
 
 fn find_squirrel_exe(base_dir: &Path, exe_name: &str) -> Option<PathBuf> {
-    let top = base_dir.join(exe_name);
-    if is_exe(&top) {
-        return Some(top);
+    if let Some(versioned) = find_latest_app_subdir_exe(base_dir, exe_name) {
+        return Some(versioned);
     }
-    let mut app_dirs: Vec<PathBuf> = fs::read_dir(base_dir)
-        .ok()?
-        .filter_map(Result::ok)
-        .map(|entry| entry.path())
-        .filter(|path| {
-            path.is_dir()
-                && path
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .is_some_and(|name| name.starts_with("app-"))
-        })
-        .collect();
-    app_dirs.sort();
-    app_dirs.reverse();
-    app_dirs
-        .into_iter()
-        .map(|dir| dir.join(exe_name))
-        .find(|path| is_exe(path))
+    let top = base_dir.join(exe_name);
+    is_exe(&top).then_some(top)
 }
 
-fn find_in_path(exe_name: &str) -> Option<PathBuf> {
+pub(crate) fn find_in_path(exe_name: &str) -> Option<PathBuf> {
     let path_var = env::var_os("PATH")?;
     for dir in env::split_paths(&path_var) {
         let candidate = dir.join(exe_name);
@@ -613,6 +641,7 @@ mod tests {
                 package_full_name:
                     "OpenAI.CodexPrimaryRuntime.v26-1209-891-0_26.1209.891.0_x64__3k8sg7r9htsxt"
                         .into(),
+                aumid: String::new(),
                 install_location: r"C:\Program Files\WindowsApps\runtime".into(),
                 executable_path: r"C:\Program Files\WindowsApps\runtime\runtime.exe".into(),
                 alias_path: None,
@@ -622,6 +651,7 @@ mod tests {
                 display_name: "ChatGPT".into(),
                 package_family_name: "OpenAI.Codex_2p2nqsd0c76g0".into(),
                 package_full_name: "OpenAI.Codex_26.1201.5006.0_x64__2p2nqsd0c76g0".into(),
+                aumid: "OpenAI.Codex_2p2nqsd0c76g0!App".into(),
                 install_location: r"C:\Program Files\WindowsApps\OpenAI.Codex".into(),
                 executable_path: r"C:\Program Files\WindowsApps\OpenAI.Codex\app\ChatGPT.exe"
                     .into(),
@@ -636,6 +666,7 @@ mod tests {
         ];
         let codex = detect_codex_desktop(&apps).unwrap();
         assert_eq!(codex.uwp_package_name, "OpenAI.Codex_2p2nqsd0c76g0");
+        assert_eq!(codex.uwp_aumid, "OpenAI.Codex_2p2nqsd0c76g0!App");
         assert!(codex.is_uwp);
         assert!(codex.exe_path.ends_with("chatgpt-desktop.exe"));
     }
@@ -652,6 +683,8 @@ mod tests {
                 proxy_children: item.proxy_children,
                 is_uwp: item.is_uwp,
                 uwp_package_name: item.uwp_package_name.clone(),
+                uwp_aumid: item.uwp_aumid.clone(),
+                isolated_profile: item.isolated_profile,
             };
             assert!(
                 crate::agents::executable(&config.exe_path).is_ok(),
@@ -667,11 +700,10 @@ mod tests {
                     config.uwp_package_name
                 );
             }
-            let (_launch, identity) = crate::proxylane::resolve_launch_target(&config)
-                .unwrap_or_else(|err| {
-                    panic!("failed to resolve launch target for {}: {err}", config.id)
-                });
-            assert!(identity.is_absolute());
+            let resolved = crate::proxylane::resolve_launch_target(&config).unwrap_or_else(|err| {
+                panic!("failed to resolve launch target for {}: {err}", config.id)
+            });
+            assert!(resolved.primary_identity.is_absolute());
         }
     }
 
