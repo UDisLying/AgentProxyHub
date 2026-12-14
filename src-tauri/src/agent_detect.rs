@@ -428,7 +428,7 @@ fn detect_chrome() -> Option<DetectedAgent> {
         is_uwp: false,
         uwp_package_name: String::new(),
         uwp_aumid: String::new(),
-        isolated_profile: Some(true),
+        isolated_profile: Some(false),
         source: "本地安装".into(),
     })
 }

@@ -49,6 +49,10 @@ const BUILTIN_LAN_RULES: &[&str] = &[
     "IP-CIDR6,fe80::/10,DIRECT,no-resolve",
 ];
 
+// Reject public UDP/443 (QUIC/HTTP3) so Chromium/Electron clients (e.g. Gemini, Chrome)
+// immediately fall back to reliable TCP/HTTP2 instead of stalling on UDP-unfriendly relays.
+const QUIC_REJECT_RULE: &str = "AND,((NETWORK,UDP),(DST-PORT,443)),REJECT";
+
 const BUILTIN_CN_SUFFIXES: &[&str] = &[
     "cn",
     "aliyun.com",
@@ -140,6 +144,7 @@ pub fn render(params: &RenderParams<'_>) -> io::Result<String> {
     let (_, compiled_user_rules) = settings::clean_and_validate_direct_rules(params.direct_rules)?;
 
     let mut rules: Vec<String> = BUILTIN_LAN_RULES.iter().map(|&r| r.to_owned()).collect();
+    rules.push(QUIC_REJECT_RULE.to_owned());
     rules.extend(compiled_user_rules);
 
     if params.routing_mode == RoutingMode::BypassCn {
@@ -306,6 +311,7 @@ mod tests {
         assert!(rules.contains(&"IP-CIDR,100.64.0.0/10,DIRECT,no-resolve".to_owned()));
         assert!(rules.contains(&"IP-CIDR6,fc00::/7,DIRECT,no-resolve".to_owned()));
         assert!(rules.contains(&"DOMAIN-SUFFIX,local,DIRECT".to_owned()));
+        assert!(rules.contains(&QUIC_REJECT_RULE.to_owned()));
         assert_eq!(rules.last().map(String::as_str), Some("MATCH,Agent-Select"));
     }
 

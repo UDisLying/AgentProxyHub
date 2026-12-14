@@ -230,7 +230,7 @@ export default function AgentsView({ coreRunning }: { coreRunning: boolean }) {
       ...agent,
       uwpAumid: agent.uwpAumid ?? "",
       isolatedProfile:
-        agent.isolatedProfile ?? (isBrowserExecutable(agent.exePath) ? true : null),
+        agent.isolatedProfile ?? (isBrowserExecutable(agent.exePath) ? false : null),
     });
   }
 
@@ -483,7 +483,7 @@ export default function AgentsView({ coreRunning }: { coreRunning: boolean }) {
                       ...draft,
                       exePath,
                       isolatedProfile: isBrowserExecutable(exePath)
-                        ? (draft.isolatedProfile ?? true)
+                        ? (draft.isolatedProfile ?? false)
                         : null,
                     });
                   }}
@@ -503,7 +503,7 @@ export default function AgentsView({ coreRunning }: { coreRunning: boolean }) {
                             ...current,
                             exePath,
                             isolatedProfile: isBrowserExecutable(exePath)
-                              ? (current.isolatedProfile ?? true)
+                              ? (current.isolatedProfile ?? false)
                               : null,
                           },
                       );
@@ -619,12 +619,12 @@ export default function AgentsView({ coreRunning }: { coreRunning: boolean }) {
                   <label className="flex cursor-pointer items-center gap-2 text-slate-800">
                     <input
                       type="checkbox"
-                      checked={draft.isolatedProfile ?? true}
+                      checked={draft.isolatedProfile ?? false}
                       onChange={(event) =>
                         setDraft({ ...draft, isolatedProfile: event.target.checked })
                       }
                     />
-                    使用独立代理配置目录（推荐：可与日常直连浏览器同时多开共存）
+                    使用独立代理配置目录（开启后不共享原有账号与书签，可与直连浏览器同时多开）
                   </label>
                 )}
                 <label className="flex cursor-pointer items-center gap-2 text-slate-800">
@@ -707,7 +707,7 @@ export default function AgentsView({ coreRunning }: { coreRunning: boolean }) {
           const canLaunch =
             Boolean(agent.exePath) || (agent.isUwp && Boolean(agent.uwpPackageName));
           const isBrowser = isBrowserExecutable(agent.exePath);
-          const usesIsolated = isBrowser && (agent.isolatedProfile ?? true);
+          const usesIsolated = isBrowser && (agent.isolatedProfile ?? false);
           const hitProxy =
             process !== undefined &&
             (process.totalConnections > 0 || process.activeConnections > 0);

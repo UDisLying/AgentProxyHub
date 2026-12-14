@@ -276,6 +276,22 @@ impl ProxyLaneHost {
             &proxy_url,
             isolated_dir.as_deref(),
         );
+
+        // Browsers natively honor --proxy-server and run strict sandbox / App-Bound Encryption
+        // protections; launching them directly avoids ProxyLane DLL injection breaking Google sign-in.
+        let is_native_browser = !resolved.packaged_aumid
+            && (is_browser_executable(&resolved.primary_identity)
+                || is_browser_executable(&resolved.launch_path));
+        if is_native_browser {
+            return launch_native_browser(
+                &resolved.launch_path,
+                &target_args,
+                &proxy_url,
+                identities,
+                existing_pids,
+            );
+        }
+
         let args = build_proxylane_cli_args(
             &resolved.launch_spec,
             resolved.packaged_aumid,
@@ -445,6 +461,59 @@ pub fn close_unmanaged_instances(
     Err(io::Error::new(
         io::ErrorKind::TimedOut,
         format!("无法结束已有「{}」进程，请检查是否有管理员权限进程在运行。", agent.name),
+    ))
+}
+
+fn launch_native_browser(
+    launch_path: &Path,
+    target_args: &[OsString],
+    proxy_url: &str,
+    identities: Vec<PathBuf>,
+    existing_pids: HashSet<u32>,
+) -> io::Result<AgentProcess> {
+    let mut cmd = Command::new(launch_path);
+    cmd.args(target_args)
+        .env_remove("ALL_PROXY")
+        .env_remove("all_proxy")
+        .env("HTTP_PROXY", proxy_url)
+        .env("HTTPS_PROXY", proxy_url)
+        .env("NO_PROXY", NO_PROXY_LIST);
+    let child = cmd.spawn()?;
+    let child_pid = child.id();
+
+    let handle = unsafe {
+        OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+            0,
+            child_pid,
+        )
+    };
+    if !handle.is_null() {
+        let owned = unsafe { OwnedHandle::from_raw_handle(handle) };
+        if matches!(wait_for(&owned, 0), Ok(false)) {
+            return Ok(AgentProcess {
+                tracked: Mutex::new((child_pid, Arc::new(owned))),
+                identities,
+                baseline_pids: existing_pids,
+            });
+        }
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if let Some((pid, process)) = find_root_candidate(0, &identities, &existing_pids)? {
+            return Ok(AgentProcess {
+                tracked: Mutex::new((pid, Arc::new(process))),
+                identities,
+                baseline_pids: existing_pids,
+            });
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+
+    Err(io::Error::new(
+        io::ErrorKind::TimedOut,
+        "浏览器已启动，但未能跟踪到新进程（可能复用了已有直连窗口）。请先关闭已有浏览器窗口后再试。",
     ))
 }
 
@@ -644,7 +713,7 @@ pub fn uses_isolated_browser_profile(agent: &AgentConfig, identity: &Path) -> bo
     }
     let is_browser =
         is_browser_executable(identity) || is_browser_executable(Path::new(&agent.exe_path));
-    is_browser && agent.isolated_profile.unwrap_or(true)
+    is_browser && agent.isolated_profile.unwrap_or(false)
 }
 
 fn has_user_data_dir_arg(args: &[String]) -> bool {
@@ -652,6 +721,19 @@ fn has_user_data_dir_arg(args: &[String]) -> bool {
         let lower = arg.to_ascii_lowercase();
         lower == "--user-data-dir" || lower.starts_with("--user-data-dir=")
     })
+}
+
+fn has_quic_override(args: &[String]) -> bool {
+    args.iter().any(|arg| {
+        let lower = arg.to_ascii_lowercase();
+        lower == "--disable-quic" || lower == "--enable-quic"
+    })
+}
+
+fn is_gemini_executable(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("gemini.exe"))
 }
 
 fn is_multi_instance_shell(identity: &Path) -> bool {
@@ -718,6 +800,11 @@ fn build_target_args(
                 )));
             }
         }
+        if (is_browser_executable(target) || is_browser_executable(target_identity))
+            && !has_quic_override(configured)
+        {
+            args.push(OsString::from("--disable-quic"));
+        }
         if let Some(dir) = isolated_user_data_dir {
             args.push(OsString::from(format!(
                 "--user-data-dir={}",
@@ -736,6 +823,12 @@ fn build_target_args(
                 args.push(OsString::from("--no-default-browser-check"));
             }
         }
+    } else if (is_gemini_executable(target) || is_gemini_executable(target_identity))
+        && !has_quic_override(configured)
+    {
+        // Gemini rejects Chromium proxy flags (--proxy-server) but allows --disable-quic,
+        // preventing UDP/443 QUIC stalls when proxied through ProxyLane.
+        args.push(OsString::from("--disable-quic"));
     }
     args.extend(configured.iter().map(OsString::from));
     args
@@ -1161,6 +1254,7 @@ mod tests {
             vec![
                 OsString::from("--proxy-server=http://127.0.0.1:10818"),
                 OsString::from(format!("--proxy-bypass-list={CHROMIUM_BYPASS_LIST}")),
+                OsString::from("--disable-quic"),
                 OsString::from(r"--user-data-dir=C:\Data\browser-profiles\google-chrome"),
                 OsString::from("--no-first-run"),
                 OsString::from("--no-default-browser-check"),
@@ -1186,11 +1280,48 @@ mod tests {
     }
 
     #[test]
-    fn gemini_uses_proxylane_without_chromium_proxy_switches() {
+    fn gemini_uses_proxylane_with_disable_quic_and_without_proxy_switches() {
         let launcher = Path::new(r"C:\Users\Test\AppData\Local\Google\Gemini\Gemini.exe");
         let app = Path::new(r"C:\Users\Test\AppData\Local\Google\Gemini\app-1.26.0\Gemini.exe");
         for path in [launcher, app] {
-            assert!(build_target_args(path, path, &[], "http://127.0.0.1:10818", None).is_empty());
+            assert_eq!(
+                build_target_args(path, path, &[], "http://127.0.0.1:10818", None),
+                vec![OsString::from("--disable-quic")]
+            );
+            assert_eq!(
+                build_target_args(
+                    path,
+                    path,
+                    &["--enable-quic".into()],
+                    "http://127.0.0.1:10818",
+                    None,
+                ),
+                vec![OsString::from("--enable-quic")]
+            );
         }
+    }
+
+    #[test]
+    fn browser_isolated_profile_defaults_to_false_unless_enabled_or_explicit_arg() {
+        let chrome = Path::new(r"C:\Program Files\Google\Chrome\Application\chrome.exe");
+        let mut agent = AgentConfig {
+            id: "google-chrome".into(),
+            name: "Google Chrome".into(),
+            exe_path: chrome.to_string_lossy().into_owned(),
+            args: Vec::new(),
+            proxy_children: true,
+            is_uwp: false,
+            uwp_package_name: String::new(),
+            uwp_aumid: String::new(),
+            isolated_profile: None,
+        };
+        assert!(!uses_isolated_browser_profile(&agent, chrome));
+
+        agent.isolated_profile = Some(true);
+        assert!(uses_isolated_browser_profile(&agent, chrome));
+
+        agent.isolated_profile = Some(false);
+        agent.args = vec![r"--user-data-dir=C:\Custom".into()];
+        assert!(uses_isolated_browser_profile(&agent, chrome));
     }
 }

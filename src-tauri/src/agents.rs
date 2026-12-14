@@ -336,7 +336,7 @@ pub fn save(dir: &Path, mut agent: AgentConfig) -> io::Result<()> {
         if agent.isolated_profile.is_none()
             && proxylane::is_browser_executable(Path::new(&agent.exe_path))
         {
-            agent.isolated_profile = Some(true);
+            agent.isolated_profile = Some(false);
         }
     }
     if agent.args.iter().any(|arg| arg.contains('\0')) {
