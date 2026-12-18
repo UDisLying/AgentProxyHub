@@ -42,6 +42,9 @@ struct Selector {
 
 impl Controller {
     pub fn new(secret: String, controller_port: u16) -> io::Result<Self> {
+        // `tauri-plugin-updater` unifies `reqwest/rustls-no-provider` across the crate graph,
+        // so ensure the process-level rustls CryptoProvider is installed before building a Client.
+        crate::ensure_rustls_crypto_provider();
         let client = Client::builder()
             .no_proxy()
             .redirect(Policy::none())
@@ -370,5 +373,13 @@ mod tests {
             "/providers/proxies/jms/%E9%A6%99%E6%B8%AF%2F100%25%3F%23/healthcheck"
         );
         assert!(url.query().is_none());
+    }
+
+    #[test]
+    fn controller_constructs_without_panicking_when_rustls_no_provider_is_unified() {
+        let controller = Controller::new("test-secret".into(), 29090)
+            .expect("Controller::new should construct reqwest blocking client cleanly");
+        assert_eq!(controller.controller_port(), 29090);
+        assert_eq!(controller.secret(), "test-secret");
     }
 }

@@ -36,6 +36,15 @@ struct SettingsSaveResult {
     port_changed_with_running_agents: usize,
 }
 
+pub(crate) fn ensure_rustls_crypto_provider() {
+    if rustls::crypto::CryptoProvider::get_default().is_none() {
+        // Match `tauri-plugin-updater`'s `ring` backend (avoids pulling `aws-lc-rs` native builds).
+        // Only returns Err if another thread installed a process-wide provider first.
+        #[allow(deprecated)]
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    }
+}
+
 pub(crate) fn data_dir(app: &AppHandle) -> Result<PathBuf, String> {
     Ok(app
         .path()
@@ -580,6 +589,8 @@ pub fn run() {
             return;
         }
     };
+
+    ensure_rustls_crypto_provider();
 
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
