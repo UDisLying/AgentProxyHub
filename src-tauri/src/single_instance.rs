@@ -2,7 +2,9 @@ use std::{
     io,
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
     ptr::null,
-    sync::Arc,
+    sync::{Arc, Mutex},
+    thread,
+    time::{Duration, Instant},
 };
 use windows_sys::Win32::{
     Foundation::{GetLastError, ERROR_ALREADY_EXISTS, WAIT_OBJECT_0},
@@ -23,11 +25,45 @@ pub struct SingleInstanceGuard {
     activate_event: Option<Arc<OwnedHandle>>,
 }
 
+/// Managed wrapper that keeps the single-instance mutex alive for normal execution
+/// while allowing the in-app updater to release it cleanly right before launching NSIS.
+pub struct SingleInstanceHolder(Mutex<Option<SingleInstanceGuard>>);
+
+impl SingleInstanceHolder {
+    pub fn new(guard: SingleInstanceGuard) -> Self {
+        Self(Mutex::new(Some(guard)))
+    }
+
+    pub fn release(&self) {
+        if let Ok(mut slot) = self.0.lock() {
+            let _ = slot.take();
+        }
+    }
+}
+
 impl SingleInstanceGuard {
-    /// Acquire the named Windows mutex for the default application instance.
-    /// Returns `Ok(None)` when another instance is already running.
+    /// Acquire the named Windows mutex for the default application instance, retrying briefly
+    /// to tolerate old-process teardown right after an in-app NSIS update relaunch.
+    /// Returns `Ok(None)` when another instance is still running.
     pub fn acquire() -> io::Result<Option<Self>> {
-        Self::acquire_named(MUTEX_NAME, ACTIVATE_EVENT_NAME)
+        Self::acquire_named_with_retry(MUTEX_NAME, ACTIVATE_EVENT_NAME, Duration::from_millis(600))
+    }
+
+    fn acquire_named_with_retry(
+        mutex_name: &str,
+        event_name: &str,
+        max_wait: Duration,
+    ) -> io::Result<Option<Self>> {
+        let deadline = Instant::now() + max_wait;
+        loop {
+            if let Some(guard) = Self::acquire_named(mutex_name, event_name)? {
+                return Ok(Some(guard));
+            }
+            if Instant::now() >= deadline {
+                return Ok(None);
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
     }
 
     fn acquire_named(mutex_name: &str, event_name: &str) -> io::Result<Option<Self>> {
@@ -140,5 +176,28 @@ mod tests {
         drop(first);
         let third = SingleInstanceGuard::acquire_named(&mutex, &event).unwrap();
         assert!(third.is_some());
+    }
+
+    #[test]
+    fn retry_acquires_mutex_released_during_update_handoff() {
+        let pid = std::process::id();
+        let mutex = format!(r"Local\AgentProxyHub.TestRetrySingleInstance.{pid}");
+        let event = format!(r"Local\AgentProxyHub.TestRetryActivate.{pid}");
+
+        let first = SingleInstanceGuard::acquire_named(&mutex, &event)
+            .unwrap()
+            .expect("first instance acquires guard");
+        let holder = Arc::new(SingleInstanceHolder::new(first));
+        let releaser = holder.clone();
+        let handle = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(150));
+            releaser.release();
+        });
+
+        let acquired =
+            SingleInstanceGuard::acquire_named_with_retry(&mutex, &event, Duration::from_secs(2))
+                .unwrap();
+        handle.join().unwrap();
+        assert!(acquired.is_some());
     }
 }

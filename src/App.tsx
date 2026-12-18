@@ -3,11 +3,15 @@ import {
   AlertTriangle,
   CheckCircle2,
   CircleStop,
+  Download,
+  ExternalLink,
   Network,
   Play,
   Radio,
+  RefreshCw,
   Settings2,
   ShieldCheck,
+  Sparkles,
   Stethoscope,
 } from "lucide-react";
 import { useEffect, useId, useRef, useState, type FormEvent } from "react";
@@ -18,6 +22,7 @@ import {
   coreStart,
   coreStatus,
   coreStop,
+  getRunningAgentSummaries,
   getSettings,
   onCoreChanged,
   onExitRequestedWithAgents,
@@ -29,6 +34,17 @@ import {
   type RunningAgentSummary,
   type ShutdownMode,
 } from "./api/tauri";
+import {
+  checkForUpdates,
+  downloadUpdate,
+  getUpdateState,
+  installDownloadedUpdate,
+  onTrayOpenUpdate,
+  onUpdateStateChanged,
+  openReleasePage,
+  skipUpdateVersion,
+  type UpdateState,
+} from "./api/updater";
 import AgentsView from "./views/AgentsView";
 import LogsView from "./views/LogsView";
 import NodesView from "./views/NodesView";
@@ -39,6 +55,24 @@ const primaryBtn =
   "inline-flex cursor-pointer items-center justify-center gap-2 rounded-lg bg-accent px-4 py-2 text-sm font-semibold text-white hover:bg-indigo-700 disabled:cursor-not-allowed disabled:opacity-50";
 const textInput =
   "min-w-0 rounded-lg border border-line bg-white px-3 py-2 text-sm text-slate-900 focus:border-accent focus:outline-1 focus:outline-accent";
+
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+function formatCheckedAt(unixSecs: number | null): string {
+  if (!unixSecs) return "尚未检查";
+  try {
+    return new Intl.DateTimeFormat("zh-CN", {
+      dateStyle: "short",
+      timeStyle: "short",
+    }).format(new Date(unixSecs * 1000));
+  } catch {
+    return new Date(unixSecs * 1000).toLocaleString();
+  }
+}
 
 export default function App() {
   const [status, setStatus] = useState<CoreStatus>();
@@ -54,6 +88,15 @@ export default function App() {
   const [directRulesText, setDirectRulesText] = useState("");
   const [autoStartOnBoot, setAutoStartOnBoot] = useState(false);
   const [autoStartCore, setAutoStartCore] = useState(false);
+  const [autoCheckUpdates, setAutoCheckUpdates] = useState(true);
+
+  const [updateState, setUpdateState] = useState<UpdateState | null>(null);
+  const [updateError, setUpdateError] = useState("");
+  const [installAgents, setInstallAgents] = useState<RunningAgentSummary[]>([]);
+  const [installingMode, setInstallingMode] = useState<ShutdownMode | null>(null);
+  const installDialogRef = useRef<HTMLDialogElement>(null);
+  const installDialogTitleId = useId();
+  const updateSectionRef = useRef<HTMLElement>(null);
 
   const [exitAgents, setExitAgents] = useState<RunningAgentSummary[]>([]);
   const [exitingMode, setExitingMode] = useState<ShutdownMode | null>(null);
@@ -65,6 +108,8 @@ export default function App() {
     let cancelled = false;
     let unlistenCore: (() => void) | undefined;
     let unlistenExit: (() => void) | undefined;
+    let unlistenUpdate: (() => void) | undefined;
+    let unlistenTrayUpdate: (() => void) | undefined;
 
     async function refresh() {
       const revision = operation.current;
@@ -85,9 +130,19 @@ export default function App() {
           setDirectRulesText(cfg.directRules.join("\n"));
           setAutoStartOnBoot(cfg.autoStartOnBoot);
           setAutoStartCore(cfg.autoStartCore);
+          setAutoCheckUpdates(cfg.autoCheckUpdates);
         }
       } catch (cause) {
         if (!cancelled) setError(String(cause));
+      }
+
+      try {
+        const initialUpdate = await getUpdateState();
+        if (!cancelled) {
+          setUpdateState(initialUpdate);
+        }
+      } catch {
+        // Non-fatal: updater status can be retried manually.
       }
 
       const stopCore = await onCoreChanged((next) => {
@@ -113,6 +168,44 @@ export default function App() {
         return;
       }
       unlistenExit = stopExit;
+
+      const stopUpdate = await onUpdateStateChanged((next) => {
+        if (cancelled) return;
+        setUpdateState(next);
+        if (next.error) {
+          setUpdateError(next.error);
+        } else if (next.phase !== "error") {
+          setUpdateError("");
+        }
+      });
+      if (cancelled) {
+        stopUpdate();
+        return;
+      }
+      unlistenUpdate = stopUpdate;
+
+      const stopTrayUpdate = await onTrayOpenUpdate(() => {
+        if (cancelled) return;
+        setView("core");
+        window.setTimeout(() => {
+          updateSectionRef.current?.scrollIntoView({ behavior: "smooth", block: "center" });
+        }, 50);
+        void checkForUpdates(true)
+          .then((next) => {
+            if (!cancelled) {
+              setUpdateState(next);
+              setUpdateError("");
+            }
+          })
+          .catch((cause) => {
+            if (!cancelled) setUpdateError(String(cause));
+          });
+      });
+      if (cancelled) {
+        stopTrayUpdate();
+        return;
+      }
+      unlistenTrayUpdate = stopTrayUpdate;
     }
 
     void refresh();
@@ -123,6 +216,8 @@ export default function App() {
       window.clearInterval(timer);
       unlistenCore?.();
       unlistenExit?.();
+      unlistenUpdate?.();
+      unlistenTrayUpdate?.();
     };
   }, []);
 
@@ -193,6 +288,7 @@ export default function App() {
         directRules,
         autoStartOnBoot,
         autoStartCore,
+        autoCheckUpdates,
       });
       setStatus(result.coreStatus);
       setMixedPortInput(String(result.settings.mixedPort));
@@ -200,6 +296,7 @@ export default function App() {
       setDirectRulesText(result.settings.directRules.join("\n"));
       setAutoStartOnBoot(result.settings.autoStartOnBoot);
       setAutoStartCore(result.settings.autoStartCore);
+      setAutoCheckUpdates(result.settings.autoCheckUpdates);
       setNotice(
         result.coreStatus.running
           ? "代理与分流设置已保存并实时生效。"
@@ -222,6 +319,119 @@ export default function App() {
     setExitingMode(mode);
     void confirmAppExit(mode);
   }
+
+  async function handleCheckUpdates() {
+    setUpdateError("");
+    try {
+      const next = await checkForUpdates(true);
+      setUpdateState(next);
+    } catch (cause) {
+      setUpdateError(String(cause));
+      const refreshed = await getUpdateState().catch(() => null);
+      if (refreshed) setUpdateState(refreshed);
+    }
+  }
+
+  async function handleDownloadUpdate() {
+    setUpdateError("");
+    try {
+      const next = await downloadUpdate((progress) => {
+        setUpdateState((prev) =>
+          prev
+            ? {
+                ...prev,
+                phase: progress.finished ? "readyToInstall" : "downloading",
+                downloadedBytes: progress.downloadedBytes,
+                totalBytes: progress.totalBytes,
+              }
+            : prev,
+        );
+      });
+      setUpdateState(next);
+    } catch (cause) {
+      setUpdateError(String(cause));
+      const refreshed = await getUpdateState().catch(() => null);
+      if (refreshed) setUpdateState(refreshed);
+    }
+  }
+
+  async function handleInstallUpdateClick() {
+    setUpdateError("");
+    try {
+      const agents = await getRunningAgentSummaries();
+      if (agents.length > 0) {
+        setInstallingMode(null);
+        setInstallAgents(agents);
+        const dialog = installDialogRef.current;
+        if (dialog && !dialog.open) {
+          dialog.showModal();
+        }
+        return;
+      }
+      await executeInstall("proxyOnly");
+    } catch (cause) {
+      setUpdateError(String(cause));
+    }
+  }
+
+  async function executeInstall(mode: ShutdownMode) {
+    setInstallingMode(mode);
+    setUpdateError("");
+    try {
+      await installDownloadedUpdate(mode);
+    } catch (cause) {
+      setInstallingMode(null);
+      installDialogRef.current?.close();
+      setUpdateError(String(cause));
+      const refreshed = await getUpdateState().catch(() => null);
+      if (refreshed) setUpdateState(refreshed);
+    }
+  }
+
+  async function handleSkipVersion(version: string) {
+    setUpdateError("");
+    try {
+      const next = await skipUpdateVersion(version);
+      setUpdateState(next);
+    } catch (cause) {
+      setUpdateError(String(cause));
+    }
+  }
+
+  async function handleOpenRelease(url: string) {
+    try {
+      await openReleasePage(url);
+    } catch (cause) {
+      setUpdateError(String(cause));
+    }
+  }
+
+  function jumpToUpdateSection() {
+    setView("core");
+    window.setTimeout(() => {
+      updateSectionRef.current?.scrollIntoView({ behavior: "smooth", block: "center" });
+    }, 50);
+  }
+
+  const updatePhase = updateState?.phase ?? "idle";
+  const activeUpdate = updateState?.update ?? null;
+  const updateBusy =
+    updatePhase === "checking" || updatePhase === "downloading" || updatePhase === "installing";
+  const isUpdateSkipped = Boolean(
+    activeUpdate && updateState?.skippedVersion === activeUpdate.version,
+  );
+  const hasVisibleUpdate = Boolean(
+    activeUpdate &&
+      !isUpdateSkipped &&
+      (updatePhase === "available" ||
+        updatePhase === "downloading" ||
+        updatePhase === "readyToInstall" ||
+        updatePhase === "installing"),
+  );
+  const downloadPercent =
+    updateState?.totalBytes && updateState.totalBytes > 0
+      ? Math.min(100, Math.round((updateState.downloadedBytes / updateState.totalBytes) * 100))
+      : null;
 
   const running = status?.running === true;
   const starting = status?.starting === true || pending === "start";
@@ -251,6 +461,19 @@ export default function App() {
               <Network size={19} aria-hidden />
             </span>
             <span className="text-lg font-semibold tracking-tight">AgentProxyHub</span>
+            {updateState?.currentVersion && (
+              <button
+                type="button"
+                onClick={jumpToUpdateSection}
+                className="inline-flex cursor-pointer items-center gap-1.5 rounded-full border border-line bg-slate-50 px-2.5 py-0.5 font-mono text-xs text-muted hover:border-indigo-300 hover:text-accent"
+                title={hasVisibleUpdate ? `发现新版本 v${activeUpdate?.version}` : "查看应用更新"}
+              >
+                v{updateState.currentVersion}
+                {hasVisibleUpdate && (
+                  <span className="size-2 rounded-full bg-accent" aria-hidden />
+                )}
+              </button>
+            )}
           </div>
           <nav aria-label="主导航" className="flex gap-1 rounded-lg bg-slate-100 p-1">
             {(
@@ -276,6 +499,119 @@ export default function App() {
       </header>
 
       <main className="mx-auto max-w-4xl px-6 py-10 sm:px-10">
+        {hasVisibleUpdate && activeUpdate && (
+          <section
+            aria-label="应用更新提示"
+            className="mb-6 rounded-2xl border border-indigo-200 bg-tint/70 p-4 shadow-sm"
+          >
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div className="min-w-0 flex-1">
+                <div className="flex flex-wrap items-center gap-2">
+                  <Sparkles size={17} className="shrink-0 text-accent" aria-hidden />
+                  <span className="text-sm font-semibold text-slate-900">
+                    发现新版本 v{activeUpdate.version}
+                  </span>
+                  <span className="rounded-full bg-white/80 px-2 py-0.5 font-mono text-xs text-muted">
+                    当前 v{activeUpdate.currentVersion}
+                  </span>
+                  <span className="rounded-full bg-white/80 px-2 py-0.5 text-xs text-muted">
+                    {activeUpdate.networkRoute === "localProxy" ? "经本地代理检测" : "直连检测"}
+                  </span>
+                </div>
+                {activeUpdate.notes.trim() && (
+                  <details className="mt-2 text-xs text-slate-700">
+                    <summary className="cursor-pointer select-none font-medium text-accent hover:underline">
+                      查看更新内容
+                    </summary>
+                    <pre className="mt-2 max-h-40 overflow-y-auto whitespace-pre-wrap rounded-lg border border-indigo-100 bg-white/90 p-3 font-sans text-xs leading-relaxed text-slate-700">
+                      {activeUpdate.notes.trim()}
+                    </pre>
+                  </details>
+                )}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                {updatePhase === "available" && updateState?.updaterSupported && (
+                  <>
+                    <button
+                      type="button"
+                      className={primaryBtn}
+                      onClick={() => void handleDownloadUpdate()}
+                    >
+                      <Download size={16} aria-hidden />
+                      下载更新
+                    </button>
+                    <button
+                      type="button"
+                      className={secondaryBtn}
+                      onClick={() => void handleSkipVersion(activeUpdate.version)}
+                    >
+                      跳过此版本
+                    </button>
+                  </>
+                )}
+                {updatePhase === "available" && !updateState?.updaterSupported && (
+                  <>
+                    <button
+                      type="button"
+                      className={primaryBtn}
+                      onClick={() => void handleOpenRelease(activeUpdate.releaseUrl)}
+                    >
+                      <ExternalLink size={16} aria-hidden />
+                      前往 Release 下载
+                    </button>
+                    <button
+                      type="button"
+                      className={secondaryBtn}
+                      onClick={() => void handleSkipVersion(activeUpdate.version)}
+                    >
+                      跳过此版本
+                    </button>
+                  </>
+                )}
+                {updatePhase === "readyToInstall" && (
+                  <button
+                    type="button"
+                    className={primaryBtn}
+                    onClick={() => void handleInstallUpdateClick()}
+                  >
+                    <RefreshCw size={16} aria-hidden />
+                    立即安装并重启
+                  </button>
+                )}
+                {updatePhase === "installing" && (
+                  <span className="text-sm font-medium text-accent" role="status">
+                    正在停止内核并拉起安装程序…
+                  </span>
+                )}
+              </div>
+            </div>
+
+            {updatePhase === "downloading" && (
+              <div className="mt-3 grid gap-1.5">
+                <div className="flex items-center justify-between text-xs text-slate-700" role="status">
+                  <span>正在下载并准备验签…</span>
+                  <span className="font-mono">
+                    {formatBytes(updateState?.downloadedBytes ?? 0)}
+                    {updateState?.totalBytes ? ` / ${formatBytes(updateState.totalBytes)}` : ""}
+                    {downloadPercent !== null ? ` (${downloadPercent}%)` : ""}
+                  </span>
+                </div>
+                {updateState?.totalBytes && updateState.totalBytes > 0 ? (
+                  <progress
+                    className="update-progress"
+                    max={updateState.totalBytes}
+                    value={updateState.downloadedBytes}
+                    aria-label="更新包下载进度"
+                  />
+                ) : (
+                  <progress className="update-progress" aria-label="更新包下载进度" />
+                )}
+              </div>
+            )}
+          </section>
+        )}
+
         {view === "logs" ? (
           <LogsView key={status?.pid ?? "offline"} coreRunning={running} />
         ) : view === "agents" ? (
@@ -487,6 +823,14 @@ export default function App() {
                     />
                     打开软件时自动启动代理内核
                   </label>
+                  <label className="flex cursor-pointer items-center gap-2">
+                    <input
+                      type="checkbox"
+                      checked={autoCheckUpdates}
+                      onChange={(e) => setAutoCheckUpdates(e.target.checked)}
+                    />
+                    启动时静默检查应用更新（每 24 小时一次）
+                  </label>
                 </div>
 
                 <div className="flex justify-end">
@@ -495,6 +839,168 @@ export default function App() {
                   </button>
                 </div>
               </form>
+            </section>
+
+            <section
+              ref={updateSectionRef}
+              id="app-update-section"
+              className="mt-6 rounded-2xl border border-line bg-panel p-6 shadow-sm"
+              aria-labelledby="app-update-title"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-4">
+                <div className="flex items-center gap-3">
+                  <span className="grid size-9 place-items-center rounded-lg bg-tint text-accent">
+                    <Download size={18} aria-hidden />
+                  </span>
+                  <div>
+                    <h2 id="app-update-title" className="text-lg font-semibold">
+                      应用更新
+                    </h2>
+                    <p className="text-xs text-muted">
+                      当前版本 <span className="font-mono">v{updateState?.currentVersion ?? "—"}</span>
+                      {" · "}上次检查：{formatCheckedAt(updateState?.lastCheckedAt ?? null)}
+                      {activeUpdate && (
+                        <>
+                          {" · "}
+                          {activeUpdate.networkRoute === "localProxy" ? "本地代理通道" : "直连通道"}
+                        </>
+                      )}
+                    </p>
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    className={secondaryBtn}
+                    onClick={() =>
+                      void handleOpenRelease(
+                        activeUpdate?.releaseUrl ??
+                          updateState?.releasesUrl ??
+                          "https://github.com/UDisLying/AgentProxyHub/releases",
+                      )
+                    }
+                  >
+                    <ExternalLink size={16} aria-hidden />
+                    Releases
+                  </button>
+                  <button
+                    type="button"
+                    className={secondaryBtn}
+                    disabled={updateBusy}
+                    onClick={() => void handleCheckUpdates()}
+                  >
+                    <RefreshCw
+                      size={16}
+                      className={updatePhase === "checking" ? "animate-spin" : undefined}
+                      aria-hidden
+                    />
+                    {updatePhase === "checking" ? "正在检查…" : "检查更新"}
+                  </button>
+                  {updatePhase === "available" && activeUpdate && updateState?.updaterSupported && (
+                    <button
+                      type="button"
+                      className={primaryBtn}
+                      onClick={() => void handleDownloadUpdate()}
+                    >
+                      <Download size={16} aria-hidden />
+                      下载 v{activeUpdate.version}
+                    </button>
+                  )}
+                  {updatePhase === "readyToInstall" && activeUpdate && (
+                    <button
+                      type="button"
+                      className={primaryBtn}
+                      onClick={() => void handleInstallUpdateClick()}
+                    >
+                      <RefreshCw size={16} aria-hidden />
+                      立即安装 v{activeUpdate.version}
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {updatePhase === "upToDate" && (
+                <p
+                  className="mt-4 flex items-center gap-2 rounded-lg bg-emerald-50 px-3 py-2 text-sm text-emerald-800"
+                  role="status"
+                >
+                  <CheckCircle2 size={16} className="shrink-0" aria-hidden />
+                  当前已是最新版本（v{updateState?.currentVersion}）。
+                </p>
+              )}
+
+              {updatePhase === "available" && activeUpdate && (
+                <div
+                  className="mt-4 rounded-xl border border-indigo-100 bg-tint/40 px-3.5 py-3 text-sm text-slate-800"
+                  role="status"
+                >
+                  <p className="font-medium">
+                    检测到新版本 <span className="font-mono">v{activeUpdate.version}</span>
+                    {!updateState?.updaterSupported && (
+                      <span className="ml-2 text-xs font-normal text-amber-800">
+                        （当前为开发构建或尚未配置验签公钥，请前往 Releases 页面下载安装）
+                      </span>
+                    )}
+                  </p>
+                  {activeUpdate.notes.trim() && (
+                    <pre className="mt-2 max-h-36 overflow-y-auto whitespace-pre-wrap rounded-lg border border-line bg-white p-2.5 font-sans text-xs leading-relaxed text-slate-700">
+                      {activeUpdate.notes.trim()}
+                    </pre>
+                  )}
+                </div>
+              )}
+
+              {updatePhase === "downloading" && (
+                <div className="mt-4 grid gap-1.5">
+                  <div className="flex items-center justify-between text-xs text-muted" role="status">
+                    <span>正在下载更新包并进行 Minisign 签名校验…</span>
+                    <span className="font-mono">
+                      {formatBytes(updateState?.downloadedBytes ?? 0)}
+                      {updateState?.totalBytes ? ` / ${formatBytes(updateState.totalBytes)}` : ""}
+                      {downloadPercent !== null ? ` (${downloadPercent}%)` : ""}
+                    </span>
+                  </div>
+                  {updateState?.totalBytes && updateState.totalBytes > 0 ? (
+                    <progress
+                      className="update-progress"
+                      max={updateState.totalBytes}
+                      value={updateState.downloadedBytes}
+                      aria-label="更新包下载进度"
+                    />
+                  ) : (
+                    <progress className="update-progress" aria-label="更新包下载进度" />
+                  )}
+                </div>
+              )}
+
+              {updatePhase === "readyToInstall" && activeUpdate && (
+                <p
+                  className="mt-4 flex items-center gap-2 rounded-lg bg-emerald-50 px-3 py-2 text-sm text-emerald-800"
+                  role="status"
+                >
+                  <CheckCircle2 size={16} className="shrink-0" aria-hidden />
+                  v{activeUpdate.version} 已下载并通过数字签名校验，点击「立即安装」即可原地升级并重启。
+                </p>
+              )}
+
+              {(updateError || updateState?.error) && (
+                <div
+                  className="mt-4 flex items-start gap-2 rounded-lg bg-red-50 px-3 py-2.5 text-sm text-red-800"
+                  role="alert"
+                >
+                  <AlertTriangle size={16} className="mt-0.5 shrink-0" aria-hidden />
+                  <span>{updateError || updateState?.error}</span>
+                </div>
+              )}
+
+              {updateState && !updateState.pubkeyConfigured && (
+                <p className="mt-3 text-xs text-muted">
+                  提示：发布正式版本前，请先生成 Minisign 密钥并将公钥写入{" "}
+                  <code className="font-mono">src-tauri/tauri.conf.json</code> 的{" "}
+                  <code className="font-mono">plugins.updater.pubkey</code>。
+                </p>
+              )}
             </section>
 
             <p className="mt-5 flex items-center gap-2 text-sm text-muted">
@@ -562,6 +1068,66 @@ export default function App() {
             onClick={() => handleExitChoice("gracefulCloseAll")}
           >
             {exitingMode === "gracefulCloseAll" ? "正在关闭应用…" : "优雅关闭应用并退出"}
+          </button>
+        </div>
+      </dialog>
+      <dialog
+        ref={installDialogRef}
+        aria-labelledby={installDialogTitleId}
+        className="m-auto w-full max-w-lg rounded-2xl border border-line bg-panel p-6 text-slate-900 shadow-xl"
+        onClose={(e) => {
+          e.currentTarget.returnValue = "";
+          if (!installingMode) {
+            setInstallAgents([]);
+          }
+        }}
+      >
+        <h1 id={installDialogTitleId} className="text-lg font-semibold">
+          安装更新前检测到托管应用仍在运行
+        </h1>
+        <p className="mt-2 text-sm text-muted">
+          当前有 {installAgents.length} 个由 AgentProxyHub 启动的应用正在运行：
+        </p>
+        {installAgents.length > 0 && (
+          <ul className="my-3 max-h-36 overflow-y-auto rounded-xl border border-line bg-slate-50 px-3.5 py-2 text-sm">
+            {installAgents.map((item) => (
+              <li key={item.id} className="flex items-center justify-between py-1">
+                <span className="font-medium">{item.name}</span>
+                <span className="font-mono text-xs text-muted">PID {item.pid}</span>
+              </li>
+            ))}
+          </ul>
+        )}
+        <p className="text-xs leading-relaxed text-amber-900">
+          选择「保留应用并更新」不会关闭已打开的 IDE 或浏览器；安装期间代理会短暂中断数秒，新版重启后将自动恢复代理内核。若新版更新了 ProxyLane 组件，建议选择「优雅关闭应用并更新」。
+        </p>
+        <div className="mt-5 flex flex-wrap justify-end gap-2">
+          <form method="dialog">
+            <button
+              type="submit"
+              value="cancel"
+              autoFocus
+              disabled={!!installingMode}
+              className={secondaryBtn}
+            >
+              取消
+            </button>
+          </form>
+          <button
+            type="button"
+            disabled={!!installingMode}
+            className={secondaryBtn}
+            onClick={() => void executeInstall("gracefulCloseAll")}
+          >
+            {installingMode === "gracefulCloseAll" ? "正在关闭应用…" : "优雅关闭应用并更新"}
+          </button>
+          <button
+            type="button"
+            disabled={!!installingMode}
+            className={primaryBtn}
+            onClick={() => void executeInstall("proxyOnly")}
+          >
+            {installingMode === "proxyOnly" ? "正在拉起安装程序…" : "保留应用并更新（推荐）"}
           </button>
         </div>
       </dialog>

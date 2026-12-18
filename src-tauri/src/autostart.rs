@@ -50,6 +50,12 @@ pub fn is_enabled() -> bool {
     status == ERROR_SUCCESS && size > 2
 }
 
+pub fn sync_path_if_enabled() {
+    if is_enabled() {
+        let _ = set_enabled(true);
+    }
+}
+
 pub fn set_enabled(enabled: bool) -> io::Result<()> {
     let subkey: Vec<u16> = RUN_SUBKEY.encode_utf16().chain([0]).collect();
     let value_name: Vec<u16> = VALUE_NAME.encode_utf16().chain([0]).collect();

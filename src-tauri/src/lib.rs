@@ -11,6 +11,7 @@ mod proxylane;
 mod settings;
 mod single_instance;
 mod tray;
+mod updater;
 mod uwp_helper;
 mod windows_job;
 
@@ -133,6 +134,7 @@ async fn save_settings(app: AppHandle, patch: SettingsPatch) -> Result<SettingsS
         next.routing_mode = patch.routing_mode;
         next.direct_rules = cleaned_rules;
         next.auto_start_core = patch.auto_start_core;
+        next.auto_check_updates = patch.auto_check_updates;
 
         if previous.auto_start_on_boot != patch.auto_start_on_boot {
             autostart::set_enabled(patch.auto_start_on_boot)?;
@@ -507,6 +509,49 @@ async fn list_uwp_apps() -> Result<Vec<uwp_helper::InstalledUwpApp>, String> {
         .map_err(|err| err.to_string())
 }
 
+#[tauri::command]
+async fn get_update_state(app: AppHandle) -> Result<updater::UpdateState, String> {
+    Ok(app.state::<updater::UpdateManager>().snapshot(&app))
+}
+
+#[tauri::command]
+async fn check_for_updates(app: AppHandle, manual: bool) -> Result<updater::UpdateState, String> {
+    let mgr = app.state::<updater::UpdateManager>().inner().clone();
+    mgr.check(&app, manual).await
+}
+
+#[tauri::command]
+async fn download_update(
+    app: AppHandle,
+    events: Channel<updater::UpdateProgressEvent>,
+) -> Result<updater::UpdateState, String> {
+    let mgr = app.state::<updater::UpdateManager>().inner().clone();
+    mgr.download(&app, events).await
+}
+
+#[tauri::command]
+async fn install_downloaded_update(
+    app: AppHandle,
+    mode: tray::ShutdownMode,
+) -> Result<(), String> {
+    let mgr = app.state::<updater::UpdateManager>().inner().clone();
+    mgr.install(&app, mode).await
+}
+
+#[tauri::command]
+async fn skip_update_version(
+    app: AppHandle,
+    version: String,
+) -> Result<updater::UpdateState, String> {
+    app.state::<updater::UpdateManager>()
+        .skip_version(&app, version)
+}
+
+#[tauri::command]
+fn open_release_page(url: String) -> Result<(), String> {
+    updater::open_release_page(&url)
+}
+
 pub fn run() {
     let raw_args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
     if raw_args.first().map(std::ffi::OsString::as_os_str)
@@ -538,10 +583,12 @@ pub fn run() {
 
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(CoreManager::default())
         .manage(AgentsManager::default())
         .manage(Monitor::default())
         .manage(tray::Shutdown::default())
+        .manage(updater::UpdateManager::default())
         .setup(move |app| {
             let handle = app.handle().clone();
             tray::install(&handle)?;
@@ -550,10 +597,13 @@ pub fn run() {
             single_instance.spawn_activation_listener(move || {
                 tray::show_window_on_main_thread(&wakeup_handle);
             });
-            // Keep `single_instance` guard alive for the lifetime of the Tauri process.
-            std::mem::forget(single_instance);
+            app.manage(single_instance::SingleInstanceHolder::new(single_instance));
 
-            if start_minimized {
+            let resume_marker = data_dir(&handle)
+                .ok()
+                .and_then(|dir| updater::consume_resume_marker(&dir));
+
+            if start_minimized && !resume_marker.as_ref().is_some_and(|m| m.show_window) {
                 if let Some(window) = app.get_webview_window("main") {
                     let _ = window.hide();
                 }
@@ -562,10 +612,13 @@ pub fn run() {
             if let Ok(dir) = data_dir(&handle) {
                 let core = handle.state::<CoreManager>().inner().clone();
                 core.sync_cached_port(&dir);
-                if settings::load(&dir)
-                    .map(|s| s.auto_start_core)
-                    .unwrap_or(false)
-                {
+                let saved = settings::load(&dir).ok();
+                if saved.as_ref().is_some_and(|s| s.auto_start_on_boot) {
+                    autostart::sync_path_if_enabled();
+                }
+                let should_start_core = saved.as_ref().is_some_and(|s| s.auto_start_core)
+                    || resume_marker.as_ref().is_some_and(|m| m.resume_core);
+                if should_start_core {
                     let boot_app = handle.clone();
                     tauri::async_runtime::spawn_blocking(move || {
                         let notifier = make_core_change_notifier(boot_app);
@@ -573,6 +626,8 @@ pub fn run() {
                     });
                 }
             }
+
+            updater::spawn_startup_auto_check(handle);
             Ok(())
         })
         .on_window_event(tray::on_window_event)
@@ -605,6 +660,12 @@ pub fn run() {
             fix_uwp_loopback,
             detect_agents,
             list_uwp_apps,
+            get_update_state,
+            check_for_updates,
+            download_update,
+            install_downloaded_update,
+            skip_update_version,
+            open_release_page,
         ])
         .build(tauri::generate_context!())
         .expect("failed to initialize AgentProxyHub")

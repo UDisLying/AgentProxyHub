@@ -1,6 +1,7 @@
 {
   "bundle": {
     "active": true,
+    "createUpdaterArtifacts": true,
     "externalBin": ["binaries/mihomo", "binaries/proxylane"],
     "resources": {
       "binaries/ProxyLaneHook32.dll": "ProxyLaneHook32.dll",

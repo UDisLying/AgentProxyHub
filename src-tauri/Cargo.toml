@@ -1,6 +1,6 @@
 [package]
 name = "agent-proxy-hub"
-version = "2.1.2"
+version = "2.2.0"
 edition = "2021"
 
 [lib]
@@ -23,6 +23,7 @@ serde_json = "1"
 serde_yaml_ng = "0.10"
 tauri = { version = "2", features = ["tray-icon"] }
 tauri-plugin-dialog = "2"
+tauri-plugin-updater = "2"
 tempfile = "3"
 tokio = { version = "1", features = ["macros", "time"] }
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect"] }

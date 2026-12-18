@@ -115,9 +115,18 @@ flowchart LR
    # Rust 单元测试
    cargo test --locked --manifest-path src-tauri/Cargo.toml
 
-   # 构建带 sidecar 的 Windows x64 NSIS 安装包
+   # 首次发版前初始化应用内更新签名密钥（仅需执行一次，私钥严禁入库）
+   ./scripts/release.ps1 -InitSigningKey
+
+   # 构建带 sidecar、数字签名与 latest.json 的 Windows x64 NSIS 安装包
    ./scripts/release.ps1
    ```
+
+### 应用内更新与发布说明
+
+- 应用内置基于 `tauri-plugin-updater` 的应用内更新机制：启动 15 秒后每 24 小时静默检查一次（可在 **内核** 页关闭或手动点击 **检查更新**，托盘菜单亦提供入口）。
+- 检查与下载优先复用运行中的本地 `mihomo` 混合代理，失败或内核未启动时自动回退直连；安装包必须通过硬编码公钥的 Minisign（Ed25519）验签后才会以 NSIS `passive` 模式原地覆盖升级，重启后自动恢复原代理内核。
+- 首次发版请执行 `./scripts/release.ps1 -InitSigningKey`，将输出公钥填入 `src-tauri/tauri.conf.json` 的 `plugins.updater.pubkey`，并离线备份私钥；发版时同步更新 `package.json`、`package-lock.json`、`src-tauri/Cargo.toml`、`src-tauri/Cargo.lock` 与 `src-tauri/tauri.conf.json` 后运行 `./scripts/release.ps1 -Publish`（若私钥设置了口令，请先设置 `$env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD`）。
 
 ---
 

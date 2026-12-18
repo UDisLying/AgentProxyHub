@@ -23,3 +23,66 @@ dialog::backdrop {
   overscroll-behavior: contain;
   background: rgb(15 23 42 / 0.45);
 }
+
+progress.update-progress {
+  appearance: none;
+  border: 0 solid;
+  overflow: clip;
+  container-type: inline-size;
+  --progress-bar-radius: 1e5px;
+  --progress-bar-track: #e2e8f0;
+  --progress-bar-fill: var(--color-accent);
+  --progress-bar-indeterminate-size: 32%;
+  --progress-bar-indeterminate-animation-duration: 1.5s;
+  inline-size: 100%;
+  block-size: 0.5rem;
+  border-radius: var(--progress-bar-radius);
+  background: var(--progress-bar-track);
+  box-shadow: inset 0 1px 2px rgb(15 23 42 / 0.08);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  progress.update-progress {
+    --progress-bar-indeterminate-animation-duration: 10s;
+  }
+}
+
+progress.update-progress:indeterminate {
+  --progress-bar-animation: var(
+    --progress-bar-indeterminate-animation,
+    update-progress-indeterminate var(--progress-bar-indeterminate-animation-duration) infinite
+      linear
+  );
+}
+
+progress.update-progress::-webkit-progress-bar {
+  background: transparent;
+}
+
+progress.update-progress::-webkit-progress-value {
+  background: var(--progress-bar-fill);
+  border-radius: var(--progress-bar-radius);
+  transition: inline-size 0.25s ease-out;
+  animation: var(--progress-bar-animation, revert-rule);
+}
+
+progress.update-progress::-moz-progress-bar {
+  background: var(--progress-bar-fill);
+  border-radius: var(--progress-bar-radius);
+  transition: inline-size 0.25s ease-out;
+  animation: var(--progress-bar-animation, revert-rule);
+}
+
+@keyframes update-progress-indeterminate {
+  from,
+  to {
+    inline-size: var(--progress-bar-indeterminate-size);
+    margin-right: auto;
+  }
+  from {
+    translate: -100%;
+  }
+  to {
+    translate: 100cqi;
+  }
+}

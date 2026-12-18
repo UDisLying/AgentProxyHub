@@ -21,6 +21,7 @@ export interface SettingsPublic {
   directRules: string[];
   autoStartOnBoot: boolean;
   autoStartCore: boolean;
+  autoCheckUpdates: boolean;
 }
 
 export interface SettingsPatch {
@@ -29,6 +30,7 @@ export interface SettingsPatch {
   directRules: string[];
   autoStartOnBoot: boolean;
   autoStartCore: boolean;
+  autoCheckUpdates: boolean;
 }
 
 export interface SettingsSaveResult {
@@ -64,6 +66,8 @@ export const saveSettings = (patch: SettingsPatch) =>
   invoke<SettingsSaveResult>("save_settings", { patch });
 export const confirmAppExit = (mode: ShutdownMode) =>
   invoke<void>("confirm_app_exit", { mode });
+export const getRunningAgentSummaries = () =>
+  invoke<RunningAgentSummary[]>("get_running_agent_summaries");
 
 export const onCoreChanged = (handler: (status: CoreStatus) => void) =>
   listen<CoreStatus>("core-changed", (event) => handler(event.payload));

@@ -36,6 +36,12 @@ pub struct AppSettings {
     pub auto_start_on_boot: bool,
     #[serde(default)]
     pub auto_start_core: bool,
+    #[serde(default = "default_auto_check_updates")]
+    pub auto_check_updates: bool,
+    #[serde(default)]
+    pub skipped_update_version: Option<String>,
+    #[serde(default)]
+    pub last_update_check_at: Option<u64>,
 }
 
 impl Default for AppSettings {
@@ -48,6 +54,9 @@ impl Default for AppSettings {
             direct_rules: Vec::new(),
             auto_start_on_boot: false,
             auto_start_core: false,
+            auto_check_updates: default_auto_check_updates(),
+            skipped_update_version: None,
+            last_update_check_at: None,
         }
     }
 }
@@ -63,6 +72,7 @@ pub struct SettingsPublic {
     pub direct_rules: Vec<String>,
     pub auto_start_on_boot: bool,
     pub auto_start_core: bool,
+    pub auto_check_updates: bool,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -73,6 +83,8 @@ pub struct SettingsPatch {
     pub direct_rules: Vec<String>,
     pub auto_start_on_boot: bool,
     pub auto_start_core: bool,
+    #[serde(default = "default_auto_check_updates")]
+    pub auto_check_updates: bool,
 }
 
 fn default_mixed_port() -> u16 {
@@ -81,6 +93,10 @@ fn default_mixed_port() -> u16 {
 
 fn default_selected_node() -> Option<String> {
     Some("Agent-Auto".to_owned())
+}
+
+fn default_auto_check_updates() -> bool {
+    true
 }
 
 impl AppSettings {
@@ -99,6 +115,7 @@ impl AppSettings {
             direct_rules: self.direct_rules.clone(),
             auto_start_on_boot: self.auto_start_on_boot,
             auto_start_core: self.auto_start_core,
+            auto_check_updates: self.auto_check_updates,
         }
     }
 }
@@ -409,5 +426,21 @@ mod tests {
                 "should reject {invalid}"
             );
         }
+    }
+
+    #[test]
+    fn deserializes_legacy_settings_with_updater_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join(SETTINGS_FILE),
+            r#"{"mixedPort":10818,"routingMode":"global","directRules":[],"autoStartOnBoot":false,"autoStartCore":true}"#,
+        )
+        .unwrap();
+
+        let loaded = load(dir.path()).unwrap();
+        assert!(loaded.auto_check_updates);
+        assert_eq!(loaded.skipped_update_version, None);
+        assert_eq!(loaded.last_update_check_at, None);
+        assert!(loaded.to_public().auto_check_updates);
     }
 }

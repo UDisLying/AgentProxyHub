@@ -14,6 +14,7 @@ use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
 
 const TRAY_ID: &str = "agent-proxy-hub";
 const SHOW: &str = "tray-show";
+const CHECK_UPDATE: &str = "tray-check-update";
 const QUIT: &str = "tray-quit";
 const LAUNCH: &str = "tray-launch:";
 const RUNNING: u8 = 0;
@@ -41,7 +42,7 @@ impl Shutdown {
 }
 
 pub fn install(app: &AppHandle) -> tauri::Result<()> {
-    let menu = menu(app, &available_agents(app))?;
+    let menu = menu(app, &available_agents(app), available_update_version(app).as_deref())?;
     let mut tray = TrayIconBuilder::with_id(TRAY_ID)
         .tooltip("AgentProxyHub")
         .menu(&menu)
@@ -69,6 +70,10 @@ pub fn install(app: &AppHandle) -> tauri::Result<()> {
 pub(crate) fn handle_menu(app: &AppHandle, id: &str) {
     match id {
         SHOW => show_window(app),
+        CHECK_UPDATE => {
+            show_window(app);
+            let _ = app.emit("tray-open-update", ());
+        }
         QUIT => request_quit(app.clone()),
         _ => {
             if let Some(agent) = id.strip_prefix(LAUNCH) {
@@ -85,10 +90,11 @@ pub fn refresh(app: &AppHandle) {
     let handle = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let agents = available_agents(&handle);
+        let update_version = available_update_version(&handle);
         let ui = handle.clone();
         let _ = handle.run_on_main_thread(move || {
             if let Some(tray) = ui.tray_by_id(TRAY_ID) {
-                if let Ok(menu) = menu(&ui, &agents) {
+                if let Ok(menu) = menu(&ui, &agents, update_version.as_deref()) {
                     let _ = tray.set_menu(Some(menu));
                 }
             }
@@ -149,6 +155,35 @@ pub fn execute_shutdown(app: AppHandle, mode: ShutdownMode) {
     });
 }
 
+/// Synchronously stops monitor, optional managed agents, ProxyLane host, and mihomo core
+/// so an in-app NSIS upgrade can overwrite installed binaries without file locks.
+pub(crate) fn shutdown_for_update(app: &AppHandle, mode: ShutdownMode) -> std::io::Result<()> {
+    if app
+        .state::<Shutdown>()
+        .0
+        .compare_exchange(RUNNING, STOPPING, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return Err(std::io::Error::other("应用正在退出或更新中。"));
+    }
+    app.state::<Monitor>().stop_all();
+    let agents = app.state::<AgentsManager>();
+    if matches!(mode, ShutdownMode::GracefulCloseAll) {
+        agents.stop_all_agents_gracefully();
+    }
+    agents.stop_host();
+    if let Err(err) = app.state::<CoreManager>().stop() {
+        app.state::<Shutdown>().0.store(RUNNING, Ordering::Release);
+        return Err(err);
+    }
+    app.state::<Shutdown>().0.store(STOPPED, Ordering::Release);
+    Ok(())
+}
+
+pub(crate) fn restore_running_after_update_failure(app: &AppHandle) {
+    app.state::<Shutdown>().0.store(RUNNING, Ordering::Release);
+}
+
 pub fn show_window_on_main_thread(app: &AppHandle) {
     let ui = app.clone();
     let _ = app.run_on_main_thread(move || {
@@ -206,7 +241,16 @@ fn available_agents(app: &AppHandle) -> Vec<(String, String, bool)> {
         .collect()
 }
 
-fn menu(app: &AppHandle, entries: &[(String, String, bool)]) -> tauri::Result<Menu<tauri::Wry>> {
+fn available_update_version(app: &AppHandle) -> Option<String> {
+    app.try_state::<crate::updater::UpdateManager>()
+        .and_then(|mgr| mgr.available_version_for_tray())
+}
+
+fn menu(
+    app: &AppHandle,
+    entries: &[(String, String, bool)],
+    update_version: Option<&str>,
+) -> tauri::Result<Menu<tauri::Wry>> {
     let menu = Menu::new(app)?;
     menu.append(&MenuItem::with_id(
         app,
@@ -232,6 +276,17 @@ fn menu(app: &AppHandle, entries: &[(String, String, bool)]) -> tauri::Result<Me
         )?)?;
     }
     menu.append(&agents)?;
+    let update_label = match update_version {
+        Some(ver) => format!("更新可用 (v{ver})…"),
+        None => "检查更新".to_owned(),
+    };
+    menu.append(&MenuItem::with_id(
+        app,
+        CHECK_UPDATE,
+        update_label,
+        true,
+        None::<&str>,
+    )?)?;
     menu.append(&PredefinedMenuItem::separator(app)?)?;
     menu.append(&MenuItem::with_id(
         app,

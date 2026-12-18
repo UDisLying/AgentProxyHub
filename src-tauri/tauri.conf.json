@@ -1,7 +1,7 @@
 {
   "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
   "productName": "AgentProxyHub",
-  "version": "2.1.2",
+  "version": "2.2.0",
   "identifier": "io.github.udislying.agentproxyhub",
   "build": {
     "beforeDevCommand": "npm run dev",
@@ -27,5 +27,16 @@
   "bundle": {
     "active": false,
     "icon": ["icons/icon.ico"]
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDhDNjgzQjAwQ0Y1REI2RTIKUldUaXRsM1BBRHRvalBJcGx4S3FTQ1N6UE9yY2FZQ2pBK3Q4eFBOcEJhcXA2bDdmeVhCSithT3YK",
+      "endpoints": [
+        "https://github.com/UDisLying/AgentProxyHub/releases/latest/download/latest.json"
+      ],
+      "windows": {
+        "installMode": "passive"
+      }
+    }
   }
 }
