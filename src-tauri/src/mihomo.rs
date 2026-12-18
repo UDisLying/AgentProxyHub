@@ -1,4 +1,4 @@
-use crate::config_gen::{GEMINI_AUTO_GROUP, GEMINI_HEALTH_URL, HEALTH_URL, JMS_PROVIDER};
+use crate::config_gen::{AUTO_GROUP, GEMINI_HEALTH_URL, HEALTH_URL, JMS_PROVIDER};
 use reqwest::{
     blocking::{Client, RequestBuilder, Response},
     redirect::Policy,
@@ -109,7 +109,7 @@ impl Controller {
             Vec::new()
         };
         let gemini_auto_node = if auto_available {
-            self.group_active_node(GEMINI_AUTO_GROUP)
+            self.resolve_leaf_node(AUTO_GROUP)
         } else {
             None
         };
@@ -198,23 +198,22 @@ impl Controller {
         Ok(Some(result.delay))
     }
 
-    /// Probes the dedicated `Gemini-Auto` group end-to-end against `GEMINI_HEALTH_URL`.
-    /// Returns `Ok(None)` when no `Gemini-Auto` group is present (e.g., no subscription configured).
+    /// Probes the currently active unified `Agent-Select` chain against `GEMINI_HEALTH_URL`.
     pub fn gemini_chain_delay(&self) -> io::Result<Option<(String, Option<u16>)>> {
         #[derive(Deserialize)]
         struct Delay {
             delay: u16,
         }
 
-        let Some(active_node) = self.group_active_node(GEMINI_AUTO_GROUP) else {
+        let Some(active_node) = self.resolve_leaf_node("Agent-Select") else {
             return Ok(None);
         };
         if active_node == "REJECT" {
-            return Ok(Some((active_node, None)));
+            return Ok(None);
         }
 
         let response = self
-            .request(Method::GET, &["proxies", GEMINI_AUTO_GROUP, "delay"])
+            .request(Method::GET, &["proxies", "Agent-Select", "delay"])
             .query(&[
                 ("url", GEMINI_HEALTH_URL),
                 ("timeout", "5000"),
@@ -234,9 +233,20 @@ impl Controller {
         }
         let result: Delay = decode(check(response, "Gemini 链路自检")?, "Gemini 链路自检")?;
         let current_node = self
-            .group_active_node(GEMINI_AUTO_GROUP)
+            .resolve_leaf_node("Agent-Select")
             .unwrap_or(active_node);
         Ok(Some((current_node, Some(result.delay))))
+    }
+
+    fn resolve_leaf_node(&self, start_group: &str) -> Option<String> {
+        let mut current = self.group_active_node(start_group)?;
+        for _ in 0..4 {
+            match self.group_active_node(&current) {
+                Some(next) if next != current => current = next,
+                _ => break,
+            }
+        }
+        Some(current)
     }
 
     fn group_active_node(&self, group: &str) -> Option<String> {
@@ -256,20 +266,9 @@ impl Controller {
             send(self.request(Method::GET, SELECTOR), "读取代理组")?,
             "读取代理组",
         )?;
-        let active_label = if selector.now == "Agent-Auto" {
-            if let Ok(resp) = send(
-                self.request(Method::GET, &["proxies", "Agent-Auto"]),
-                "读取自动组",
-            ) {
-                if let Ok(auto_sel) = decode::<Selector>(resp, "读取自动组") {
-                    if !auto_sel.now.is_empty() {
-                        format!("Agent-Auto ({})", auto_sel.now)
-                    } else {
-                        selector.now.clone()
-                    }
-                } else {
-                    selector.now.clone()
-                }
+        let active_label = if selector.now == AUTO_GROUP {
+            if let Some(leaf) = self.resolve_leaf_node(AUTO_GROUP) {
+                format!("{AUTO_GROUP} ({leaf})")
             } else {
                 selector.now.clone()
             }

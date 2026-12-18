@@ -199,7 +199,7 @@ export default function NodesView({ corePid }: { corePid: number | null }) {
             </h2>
             {autoAvailable && (
               <p className="mt-1 text-xs text-muted">
-                Gemini 专属自动优选（自动避开 Gemini 超时节点）：
+                Agent-Auto 当前优选（优先 Gemini 可达节点，全站统一出口 IP）：
                 <span className="font-mono text-slate-700">
                   {nodes?.geminiAutoNode ?? "探测中…"}
                 </span>

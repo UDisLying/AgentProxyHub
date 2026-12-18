@@ -6,12 +6,7 @@ use std::{collections::BTreeMap, fs, io, path::Path};
 pub const JMS_PROVIDER: &str = "jms";
 pub const HEALTH_URL: &str = "https://www.gstatic.com/generate_204";
 pub const GEMINI_HEALTH_URL: &str = "https://gemini.google.com/robots.txt";
-pub const GEMINI_AUTO_GROUP: &str = "Gemini-Auto";
-const GEMINI_ROUTED_DOMAINS: &[&str] = &[
-    "gemini.google.com",
-    "bard.google.com",
-    "robinfrontend-pa.googleapis.com",
-];
+pub const AUTO_GROUP: &str = "Agent-Auto";
 const CN_DOMAIN_RULES_URL: &str =
     "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/cn.yaml";
 const CN_IP_RULES_URL: &str =
@@ -154,12 +149,6 @@ pub fn render(params: &RenderParams<'_>) -> io::Result<String> {
     rules.push(QUIC_REJECT_RULE.to_owned());
     rules.extend(compiled_user_rules);
 
-    if params.subscription.is_some() {
-        for domain in GEMINI_ROUTED_DOMAINS {
-            rules.push(format!("DOMAIN-SUFFIX,{domain},{GEMINI_AUTO_GROUP}"));
-        }
-    }
-
     if params.routing_mode == RoutingMode::BypassCn {
         for suffix in BUILTIN_CN_SUFFIXES {
             rules.push(format!("DOMAIN-SUFFIX,{suffix},DIRECT"));
@@ -241,13 +230,14 @@ pub fn render(params: &RenderParams<'_>) -> io::Result<String> {
                 "health-check": { "enable": true, "url": HEALTH_URL, "interval": 300 }
             }
         });
+        // Keep a single unified exit IP for all proxied domains (avoiding Google's
+        // cross-subdomain IP mismatch /sorry block when accounts/www/gemini diverge),
+        // and probe Gemini directly in Agent-Auto so Gemini-blackholed nodes are avoided.
         config["proxy-groups"] = json!([
-            { "name": "Agent-Auto", "type": "url-test", "use": [params.provider], "url": HEALTH_URL,
-              "interval": 300, "tolerance": 50, "empty-fallback": "REJECT" },
-            { "name": GEMINI_AUTO_GROUP, "type": "url-test", "use": [params.provider], "url": GEMINI_HEALTH_URL,
+            { "name": AUTO_GROUP, "type": "url-test", "use": [params.provider], "url": GEMINI_HEALTH_URL,
               "expected-status": "200", "interval": 180, "timeout": 5000, "tolerance": 100,
               "lazy": false, "empty-fallback": "REJECT" },
-            { "name": "Agent-Select", "type": "select", "proxies": ["Agent-Auto"], "use": [params.provider] }
+            { "name": "Agent-Select", "type": "select", "proxies": [AUTO_GROUP], "use": [params.provider] }
         ]);
     } else {
         config["proxy-groups"] = json!([
@@ -328,13 +318,12 @@ mod tests {
         assert!(rules.contains(&"IP-CIDR6,fc00::/7,DIRECT,no-resolve".to_owned()));
         assert!(rules.contains(&"DOMAIN-SUFFIX,local,DIRECT".to_owned()));
         assert!(rules.contains(&QUIC_REJECT_RULE.to_owned()));
-        assert!(!rules.iter().any(|r| r.contains(GEMINI_AUTO_GROUP)));
+        assert!(!rules.iter().any(|r| r.contains("gemini.google.com")));
         assert_eq!(rules.last().map(String::as_str), Some("MATCH,Agent-Select"));
     }
 
     #[test]
-    fn subscription_adds_dedicated_gemini_auto_group_and_routing_rules() {
-        let custom = vec!["gemini.google.com".to_owned()];
+    fn subscription_uses_unified_gemini_probed_auto_group_without_splitting_google_ips() {
         let params = RenderParams {
             mixed_port: 10818,
             controller_port: 19090,
@@ -342,19 +331,20 @@ mod tests {
             provider: "jms",
             secret: "sec",
             routing_mode: RoutingMode::Global,
-            direct_rules: &custom,
+            direct_rules: &[],
         };
         let cfg: Value = serde_yaml_ng::from_str(&render(&params).unwrap()).unwrap();
         let groups = cfg["proxy-groups"].as_array().unwrap();
-        let gemini_group = groups
+        assert_eq!(groups.len(), 2);
+        let auto_group = groups
             .iter()
-            .find(|g| g["name"] == GEMINI_AUTO_GROUP)
-            .expect("Gemini-Auto group should exist when subscription is configured");
-        assert_eq!(gemini_group["type"], "url-test");
-        assert_eq!(gemini_group["url"], GEMINI_HEALTH_URL);
-        assert_eq!(gemini_group["expected-status"], "200");
-        assert_eq!(gemini_group["lazy"], false);
-        assert_eq!(gemini_group["use"], json!(["jms"]));
+            .find(|g| g["name"] == AUTO_GROUP)
+            .expect("Agent-Auto group should exist when subscription is configured");
+        assert_eq!(auto_group["type"], "url-test");
+        assert_eq!(auto_group["url"], GEMINI_HEALTH_URL);
+        assert_eq!(auto_group["expected-status"], "200");
+        assert_eq!(auto_group["lazy"], false);
+        assert_eq!(auto_group["use"], json!(["jms"]));
 
         let rules: Vec<&str> = cfg["rules"]
             .as_array()
@@ -362,22 +352,9 @@ mod tests {
             .iter()
             .map(|v| v.as_str().unwrap())
             .collect();
-        let user_direct_idx = rules
-            .iter()
-            .position(|&r| r == "DOMAIN-SUFFIX,gemini.google.com,DIRECT")
-            .unwrap();
-        let gemini_rule_idx = rules
-            .iter()
-            .position(|&r| r == "DOMAIN-SUFFIX,gemini.google.com,Gemini-Auto")
-            .unwrap();
-        let match_idx = rules
-            .iter()
-            .position(|&r| r == "MATCH,Agent-Select")
-            .unwrap();
-        assert!(user_direct_idx < gemini_rule_idx);
-        assert!(gemini_rule_idx < match_idx);
-        assert!(rules.contains(&"DOMAIN-SUFFIX,bard.google.com,Gemini-Auto"));
-        assert!(rules.contains(&"DOMAIN-SUFFIX,robinfrontend-pa.googleapis.com,Gemini-Auto"));
+        // Ensure Gemini domains are NOT split away from MATCH,Agent-Select onto a different exit IP.
+        assert!(!rules.iter().any(|r| r.contains("gemini.google.com")));
+        assert_eq!(rules.last().copied(), Some("MATCH,Agent-Select"));
     }
 
     #[test]

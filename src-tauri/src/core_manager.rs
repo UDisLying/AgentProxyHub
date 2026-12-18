@@ -676,13 +676,13 @@ impl CoreManager {
             )
         };
 
-        if let Some(ref g_node) = gemini_node {
+        if let Some(ref _g_node) = gemini_node {
             if let Some(g_ms) = gemini_delay_ms {
-                message.push_str(&format!("；Gemini 专属优选 → {g_node}（{g_ms} ms）。"));
+                message.push_str(&format!("；Gemini 探测成功（{g_ms} ms）。"));
             } else {
-                message.push_str(&format!(
-                    "；Gemini 专属优选（{g_node}）探测超时，请检查订阅节点对 Gemini 的可达性。"
-                ));
+                message.push_str(
+                    "；但当前节点探测 Gemini 超时，建议切回 Agent-Auto 或切换 Gemini 可达节点。",
+                );
             }
         } else if !message.ends_with('。') {
             message.push('。');
