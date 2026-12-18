@@ -42,6 +42,8 @@ export interface ProxySelfTestResult {
   localPortOk: boolean;
   activeNode: string;
   delayMs: number | null;
+  geminiNode?: string | null;
+  geminiDelayMs?: number | null;
   message: string;
 }
 

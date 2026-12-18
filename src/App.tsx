@@ -371,7 +371,9 @@ export default function App() {
                 <div
                   className={
                     "mx-6 mb-5 flex items-start gap-2.5 rounded-lg px-3.5 py-2.5 text-sm " +
-                    (selfTest.localPortOk && selfTest.delayMs !== null
+                    (selfTest.localPortOk &&
+                    selfTest.delayMs !== null &&
+                    (selfTest.geminiNode == null || selfTest.geminiDelayMs !== null)
                       ? "bg-emerald-50 text-emerald-800"
                       : "bg-amber-50 text-amber-900")
                   }

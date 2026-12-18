@@ -77,6 +77,8 @@ pub struct ProxySelfTestResult {
     pub local_port_ok: bool,
     pub active_node: String,
     pub delay_ms: Option<u16>,
+    pub gemini_node: Option<String>,
+    pub gemini_delay_ms: Option<u16>,
     pub message: String,
 }
 
@@ -645,29 +647,54 @@ impl CoreManager {
                 local_port_ok: false,
                 active_node: "未知".to_owned(),
                 delay_ms: None,
+                gemini_node: None,
+                gemini_delay_ms: None,
                 message: format!("本地混合端口 127.0.0.1:{mixed_port} SOCKS5 握手失败。"),
             });
         }
 
         let controller = self.controller()?;
         let (active_node, delay_ms) = controller.active_chain_delay()?;
-        let message = if active_node == "REJECT" {
+        let (gemini_node, gemini_delay_ms) = if active_node == "REJECT" {
+            (None, None)
+        } else {
+            match controller.gemini_chain_delay() {
+                Ok(Some((node, ms))) => (Some(node), ms),
+                _ => (None, None),
+            }
+        };
+
+        let mut message = if active_node == "REJECT" {
             format!(
                 "本地端口 127.0.0.1:{mixed_port} 正常响应，但尚未配置有效订阅（当前出站为 REJECT）。"
             )
         } else if let Some(ms) = delay_ms {
-            format!("链路畅通：127.0.0.1:{mixed_port} → {active_node} → 连通性探测成功（{ms} ms）。")
+            format!("链路畅通：127.0.0.1:{mixed_port} → {active_node} → 通用探测成功（{ms} ms）")
         } else {
             format!(
-                "本地端口 127.0.0.1:{mixed_port} 正常，但当前节点「{active_node}」访问外网探测超时或不可达，请尝试切换节点或更新订阅。"
+                "本地端口 127.0.0.1:{mixed_port} 正常，但当前节点「{active_node}」访问外网探测超时或不可达，请尝试切换节点或更新订阅"
             )
         };
+
+        if let Some(ref g_node) = gemini_node {
+            if let Some(g_ms) = gemini_delay_ms {
+                message.push_str(&format!("；Gemini 专属优选 → {g_node}（{g_ms} ms）。"));
+            } else {
+                message.push_str(&format!(
+                    "；Gemini 专属优选（{g_node}）探测超时，请检查订阅节点对 Gemini 的可达性。"
+                ));
+            }
+        } else if !message.ends_with('。') {
+            message.push('。');
+        }
 
         Ok(ProxySelfTestResult {
             mixed_port,
             local_port_ok,
             active_node,
             delay_ms,
+            gemini_node,
+            gemini_delay_ms,
             message,
         })
     }

@@ -1,4 +1,4 @@
-use crate::config_gen::{HEALTH_URL, JMS_PROVIDER};
+use crate::config_gen::{GEMINI_AUTO_GROUP, GEMINI_HEALTH_URL, HEALTH_URL, JMS_PROVIDER};
 use reqwest::{
     blocking::{Client, RequestBuilder, Response},
     redirect::Policy,
@@ -23,6 +23,7 @@ pub struct Controller {
 pub struct Nodes {
     pub selected: String,
     pub auto_available: bool,
+    pub gemini_auto_node: Option<String>,
     pub proxies: Vec<Node>,
 }
 
@@ -107,9 +108,15 @@ impl Controller {
         } else {
             Vec::new()
         };
+        let gemini_auto_node = if auto_available {
+            self.group_active_node(GEMINI_AUTO_GROUP)
+        } else {
+            None
+        };
         Ok(Nodes {
             selected: selector.now,
             auto_available,
+            gemini_auto_node,
             proxies,
         })
     }
@@ -153,6 +160,14 @@ impl Controller {
     }
 
     pub fn delay(&self, name: &str) -> io::Result<Option<u16>> {
+        self.delay_for_url(name, HEALTH_URL, "204")
+    }
+
+    pub fn delay_gemini(&self, name: &str) -> io::Result<Option<u16>> {
+        self.delay_for_url(name, GEMINI_HEALTH_URL, "200")
+    }
+
+    fn delay_for_url(&self, name: &str, url: &str, expected: &str) -> io::Result<Option<u16>> {
         #[derive(Deserialize)]
         struct Delay {
             delay: u16,
@@ -169,11 +184,7 @@ impl Controller {
                 Method::GET,
                 &[providers, proxies, provider, name, "healthcheck"],
             )
-            .query(&[
-                ("url", HEALTH_URL),
-                ("timeout", "5000"),
-                ("expected", "204"),
-            ])
+            .query(&[("url", url), ("timeout", "5000"), ("expected", expected)])
             .timeout(Duration::from_secs(8))
             .send()
             .map_err(|err| request_error(&err, "测试节点延迟"))?;
@@ -185,6 +196,53 @@ impl Controller {
         }
         let result: Delay = decode(check(response, "测试节点延迟")?, "测试节点延迟")?;
         Ok(Some(result.delay))
+    }
+
+    /// Probes the dedicated `Gemini-Auto` group end-to-end against `GEMINI_HEALTH_URL`.
+    /// Returns `Ok(None)` when no `Gemini-Auto` group is present (e.g., no subscription configured).
+    pub fn gemini_chain_delay(&self) -> io::Result<Option<(String, Option<u16>)>> {
+        #[derive(Deserialize)]
+        struct Delay {
+            delay: u16,
+        }
+
+        let Some(active_node) = self.group_active_node(GEMINI_AUTO_GROUP) else {
+            return Ok(None);
+        };
+        if active_node == "REJECT" {
+            return Ok(Some((active_node, None)));
+        }
+
+        let response = self
+            .request(Method::GET, &["proxies", GEMINI_AUTO_GROUP, "delay"])
+            .query(&[
+                ("url", GEMINI_HEALTH_URL),
+                ("timeout", "5000"),
+                ("expected", "200"),
+            ])
+            .timeout(Duration::from_secs(8))
+            .send()
+            .map_err(|err| request_error(&err, "Gemini 链路自检"))?;
+
+        if matches!(
+            response.status(),
+            StatusCode::SERVICE_UNAVAILABLE
+                | StatusCode::GATEWAY_TIMEOUT
+                | StatusCode::BAD_GATEWAY
+        ) {
+            return Ok(Some((active_node, None)));
+        }
+        let result: Delay = decode(check(response, "Gemini 链路自检")?, "Gemini 链路自检")?;
+        let current_node = self
+            .group_active_node(GEMINI_AUTO_GROUP)
+            .unwrap_or(active_node);
+        Ok(Some((current_node, Some(result.delay))))
+    }
+
+    fn group_active_node(&self, group: &str) -> Option<String> {
+        let resp = send(self.request(Method::GET, &["proxies", group]), "读取代理组").ok()?;
+        let selector = decode::<Selector>(resp, "读取代理组").ok()?;
+        (!selector.now.is_empty()).then_some(selector.now)
     }
 
     /// Probes the currently active `Agent-Select` outbound chain end-to-end.

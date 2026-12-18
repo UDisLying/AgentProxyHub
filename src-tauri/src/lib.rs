@@ -259,6 +259,18 @@ async fn measure_node(app: AppHandle, name: String) -> Result<Option<u16>, Strin
 }
 
 #[tauri::command]
+async fn measure_node_gemini(app: AppHandle, name: String) -> Result<Option<u16>, String> {
+    let controller = app
+        .state::<CoreManager>()
+        .controller()
+        .map_err(|err| err.to_string())?;
+    tauri::async_runtime::spawn_blocking(move || controller.delay_gemini(&name))
+        .await
+        .map_err(|err| err.to_string())?
+        .map_err(|err| err.to_string())
+}
+
+#[tauri::command]
 async fn get_agents(app: AppHandle) -> Result<Vec<AgentConfig>, String> {
     let dir = data_dir(&app)?;
     tauri::async_runtime::spawn_blocking(move || agents::read(&dir))
@@ -579,6 +591,7 @@ pub fn run() {
             update_jms,
             select_node,
             measure_node,
+            measure_node_gemini,
             get_agents,
             save_agent,
             delete_agent,

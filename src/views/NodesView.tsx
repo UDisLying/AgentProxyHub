@@ -3,6 +3,7 @@ import { useEffect, useState, type FormEvent } from "react";
 import {
   listNodes,
   measureNode,
+  measureNodeGemini,
   saveSubscription,
   selectNode,
   updateJms,
@@ -25,6 +26,7 @@ export default function NodesView({ corePid }: { corePid: number | null }) {
   const [url, setUrl] = useState("");
   const [nodes, setNodes] = useState<MihomoNodes>();
   const [delays, setDelays] = useState<Map<string, Delay>>(new Map());
+  const [geminiDelays, setGeminiDelays] = useState<Map<string, Delay>>(new Map());
   const [action, setAction] = useState<Action | undefined>("loading");
   const [notice, setNotice] = useState("");
   const [error, setError] = useState("");
@@ -79,6 +81,7 @@ export default function NodesView({ corePid }: { corePid: number | null }) {
       setRememberedNode(cfg.selectedNode);
       setUrl("");
       setDelays(new Map());
+      setGeminiDelays(new Map());
       setNotice(corePid === null ? "已保存。下次启动内核时加载。" : "已保存并热重载。");
       if (corePid !== null) setNodes(await listNodes());
     });
@@ -88,6 +91,7 @@ export default function NodesView({ corePid }: { corePid: number | null }) {
     void run("refreshing", async () => {
       setNodes(await updateJms());
       setDelays(new Map());
+      setGeminiDelays(new Map());
       setNotice("订阅节点已更新。");
     });
   }
@@ -104,20 +108,21 @@ export default function NodesView({ corePid }: { corePid: number | null }) {
     if (!nodes) return;
     void run("testing", async () => {
       setDelays(new Map());
+      setGeminiDelays(new Map());
       const queue = nodes.proxies.map(({ name }) => name);
       await Promise.all(
         Array.from({ length: Math.min(4, queue.length) }, async () => {
           for (let name = queue.shift(); name !== undefined; name = queue.shift()) {
-            let delay: Delay;
-            try {
-              delay = await measureNode(name);
-            } catch {
-              delay = "error";
-            }
-            setDelays((previous) => new Map(previous).set(name, delay));
+            const [generalDelay, geminiDelay] = await Promise.all([
+              measureNode(name).catch(() => "error" as const),
+              measureNodeGemini(name).catch(() => "error" as const),
+            ]);
+            setDelays((previous) => new Map(previous).set(name, generalDelay));
+            setGeminiDelays((previous) => new Map(previous).set(name, geminiDelay));
           }
         }),
       );
+      setNodes(await listNodes());
     });
   }
 
@@ -188,9 +193,19 @@ export default function NodesView({ corePid }: { corePid: number | null }) {
         aria-labelledby="nodes-title"
       >
         <div className="flex flex-wrap items-center justify-between gap-3 p-6">
-          <h2 id="nodes-title" className="text-xl font-semibold">
-            可用节点
-          </h2>
+          <div>
+            <h2 id="nodes-title" className="text-xl font-semibold">
+              可用节点
+            </h2>
+            {autoAvailable && (
+              <p className="mt-1 text-xs text-muted">
+                Gemini 专属自动优选（自动避开 Gemini 超时节点）：
+                <span className="font-mono text-slate-700">
+                  {nodes?.geminiAutoNode ?? "探测中…"}
+                </span>
+              </p>
+            )}
+          </div>
           <div className="flex flex-wrap gap-2">
             <button
               type="button"
@@ -232,10 +247,13 @@ export default function NodesView({ corePid }: { corePid: number | null }) {
                 <th scope="col" className="px-6 py-2.5 font-medium">
                   节点
                 </th>
-                <th scope="col" className="w-24 py-2.5 font-medium sm:w-32">
-                  延迟
+                <th scope="col" className="w-24 py-2.5 font-medium sm:w-28">
+                  通用延迟
                 </th>
-                <th scope="col" className="w-28 px-3 py-2.5 text-right font-medium sm:w-32 sm:px-6">
+                <th scope="col" className="w-24 py-2.5 font-medium sm:w-28">
+                  Gemini
+                </th>
+                <th scope="col" className="w-24 px-3 py-2.5 text-right font-medium sm:w-28 sm:px-6">
                   选择
                 </th>
               </tr>
@@ -244,14 +262,18 @@ export default function NodesView({ corePid }: { corePid: number | null }) {
               {rows.map(({ name, type }) => {
                 const selected = nodes?.selected === name;
                 const delay = delays.get(name);
-                const delayLabel =
-                  delay === null
+                const geminiDelay = geminiDelays.get(name);
+                const formatDelay = (value: Delay | undefined) =>
+                  value === null
                     ? "不可达"
-                    : delay === "error"
+                    : value === "error"
                       ? "测速失败"
-                      : delay === undefined
+                      : value === undefined
                         ? "—"
-                        : delay + " ms";
+                        : value + " ms";
+                const delayLabel = formatDelay(delay);
+                const geminiLabel = name === "Agent-Auto" ? "自动优选" : formatDelay(geminiDelay);
+                const geminiBad = geminiDelay === null || geminiDelay === "error";
                 return (
                   <tr key={name} className="border-t border-line">
                     <th scope="row" className="px-6 py-3 text-left font-medium">
@@ -259,6 +281,14 @@ export default function NodesView({ corePid }: { corePid: number | null }) {
                       <span className="mt-0.5 block text-xs font-normal text-muted">{type}</span>
                     </th>
                     <td className="py-3 font-mono text-muted">{delayLabel}</td>
+                    <td
+                      className={
+                        "py-3 font-mono " +
+                        (geminiBad ? "text-amber-700" : "text-muted")
+                      }
+                    >
+                      {geminiLabel}
+                    </td>
                     <td className="px-3 py-3 text-right sm:px-6">
                       {selected ? (
                         <span className="inline-flex items-center gap-1 text-sm font-medium text-emerald-700">

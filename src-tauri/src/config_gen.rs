@@ -5,6 +5,13 @@ use std::{collections::BTreeMap, fs, io, path::Path};
 
 pub const JMS_PROVIDER: &str = "jms";
 pub const HEALTH_URL: &str = "https://www.gstatic.com/generate_204";
+pub const GEMINI_HEALTH_URL: &str = "https://gemini.google.com/robots.txt";
+pub const GEMINI_AUTO_GROUP: &str = "Gemini-Auto";
+const GEMINI_ROUTED_DOMAINS: &[&str] = &[
+    "gemini.google.com",
+    "bard.google.com",
+    "robinfrontend-pa.googleapis.com",
+];
 const CN_DOMAIN_RULES_URL: &str =
     "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/cn.yaml";
 const CN_IP_RULES_URL: &str =
@@ -147,6 +154,12 @@ pub fn render(params: &RenderParams<'_>) -> io::Result<String> {
     rules.push(QUIC_REJECT_RULE.to_owned());
     rules.extend(compiled_user_rules);
 
+    if params.subscription.is_some() {
+        for domain in GEMINI_ROUTED_DOMAINS {
+            rules.push(format!("DOMAIN-SUFFIX,{domain},{GEMINI_AUTO_GROUP}"));
+        }
+    }
+
     if params.routing_mode == RoutingMode::BypassCn {
         for suffix in BUILTIN_CN_SUFFIXES {
             rules.push(format!("DOMAIN-SUFFIX,{suffix},DIRECT"));
@@ -231,6 +244,9 @@ pub fn render(params: &RenderParams<'_>) -> io::Result<String> {
         config["proxy-groups"] = json!([
             { "name": "Agent-Auto", "type": "url-test", "use": [params.provider], "url": HEALTH_URL,
               "interval": 300, "tolerance": 50, "empty-fallback": "REJECT" },
+            { "name": GEMINI_AUTO_GROUP, "type": "url-test", "use": [params.provider], "url": GEMINI_HEALTH_URL,
+              "expected-status": "200", "interval": 180, "timeout": 5000, "tolerance": 100,
+              "lazy": false, "empty-fallback": "REJECT" },
             { "name": "Agent-Select", "type": "select", "proxies": ["Agent-Auto"], "use": [params.provider] }
         ]);
     } else {
@@ -312,7 +328,56 @@ mod tests {
         assert!(rules.contains(&"IP-CIDR6,fc00::/7,DIRECT,no-resolve".to_owned()));
         assert!(rules.contains(&"DOMAIN-SUFFIX,local,DIRECT".to_owned()));
         assert!(rules.contains(&QUIC_REJECT_RULE.to_owned()));
+        assert!(!rules.iter().any(|r| r.contains(GEMINI_AUTO_GROUP)));
         assert_eq!(rules.last().map(String::as_str), Some("MATCH,Agent-Select"));
+    }
+
+    #[test]
+    fn subscription_adds_dedicated_gemini_auto_group_and_routing_rules() {
+        let custom = vec!["gemini.google.com".to_owned()];
+        let params = RenderParams {
+            mixed_port: 10818,
+            controller_port: 19090,
+            subscription: Some("https://example.invalid/sub"),
+            provider: "jms",
+            secret: "sec",
+            routing_mode: RoutingMode::Global,
+            direct_rules: &custom,
+        };
+        let cfg: Value = serde_yaml_ng::from_str(&render(&params).unwrap()).unwrap();
+        let groups = cfg["proxy-groups"].as_array().unwrap();
+        let gemini_group = groups
+            .iter()
+            .find(|g| g["name"] == GEMINI_AUTO_GROUP)
+            .expect("Gemini-Auto group should exist when subscription is configured");
+        assert_eq!(gemini_group["type"], "url-test");
+        assert_eq!(gemini_group["url"], GEMINI_HEALTH_URL);
+        assert_eq!(gemini_group["expected-status"], "200");
+        assert_eq!(gemini_group["lazy"], false);
+        assert_eq!(gemini_group["use"], json!(["jms"]));
+
+        let rules: Vec<&str> = cfg["rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        let user_direct_idx = rules
+            .iter()
+            .position(|&r| r == "DOMAIN-SUFFIX,gemini.google.com,DIRECT")
+            .unwrap();
+        let gemini_rule_idx = rules
+            .iter()
+            .position(|&r| r == "DOMAIN-SUFFIX,gemini.google.com,Gemini-Auto")
+            .unwrap();
+        let match_idx = rules
+            .iter()
+            .position(|&r| r == "MATCH,Agent-Select")
+            .unwrap();
+        assert!(user_direct_idx < gemini_rule_idx);
+        assert!(gemini_rule_idx < match_idx);
+        assert!(rules.contains(&"DOMAIN-SUFFIX,bard.google.com,Gemini-Auto"));
+        assert!(rules.contains(&"DOMAIN-SUFFIX,robinfrontend-pa.googleapis.com,Gemini-Auto"));
     }
 
     #[test]
