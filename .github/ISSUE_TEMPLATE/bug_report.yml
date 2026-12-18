@@ -1,0 +1,43 @@
+name: Bug Report
+description: 反馈 AgentProxyHub 的运行异常、代理注入或节点分流问题
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: 问题描述
+      description: 清晰描述遇到的现象以及预期行为。
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: AgentProxyHub 版本
+      placeholder: "例如：v2.1.2"
+    validations:
+      required: true
+
+  - type: input
+    id: target_app
+    attributes:
+      label: 受控目标应用与版本（如适用）
+      placeholder: "例如：Gemini Desktop v1.27.4 / Antigravity / Codex UWP / Chrome"
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: 复现步骤
+      placeholder: |
+        1. 启动内核并配置订阅
+        2. 在「应用」页点击启动 ...
+        3. 观察到 ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: 关键日志或链路自检输出
+      description: 请务必脱敏，不要包含订阅链接、节点密码或个人 Token。

@@ -1,46 +1,137 @@
 # AgentProxyHub
 
-Windows 桌面端的本地 AI Agent 代理管理器。支持 Agent 受控代理启动、mihomo 内核守护与自愈、单订阅管理、节点测速/记忆和热切换。混合代理端口默认监听 `127.0.0.1:10818`（支持自定义并持久化），控制接口自动绑定本机空闲高位回环端口（彻底避免与本机 Clash / Mihomo 默认的 `9090` 冲突）。TUN 关闭，主应用无需管理员权限，也不修改 Windows 系统代理。
+[![Latest Release](https://img.shields.io/github/v/release/UDisLying/AgentProxyHub?style=flat-square)](https://github.com/UDisLying/AgentProxyHub/releases/latest)
+[![Platform](https://img.shields.io/badge/platform-Windows%20x64-0078D6?style=flat-square)](#快速上手)
+[![Stack](https://img.shields.io/badge/Tauri%20v2-Rust%20%2B%20React-24C8DB?style=flat-square)](#从源码构建)
+[![License: MIT](https://img.shields.io/badge/license-MIT-emerald?style=flat-square)](LICENSE)
 
-## 开发
+> **面向 Windows 本地 AI Agent（Antigravity、Claude Desktop、Codex UWP、Gemini Desktop、Chrome / AI CLI）的轻量级进程级代理管理器。**  
+> **不开 TUN、无需管理员权限、不修改 Windows 系统代理**，只把你指定的 AI 工具精准接入本地 `mihomo` 代理链路，不影响宿主机日常直连、公司内网、WSL2 与 Tailscale。
 
-环境需要 Node.js 20.19+ 或 22.12+、Rust MSVC 工具链、Visual Studio C++ Build Tools 和 WebView2。Tauri CLI 随 npm 依赖安装。
+[下载最新版安装包 (GitHub Releases)](https://github.com/UDisLying/AgentProxyHub/releases/latest) · [项目介绍页 (udislying.com)](https://udislying.com/zh/projects/agent-proxy-hub) · [反馈问题](https://github.com/UDisLying/AgentProxyHub/issues)
 
-1. 运行 `npm ci`。
-2. 按 [sidecar 说明](src-tauri/binaries/README.md) 放置 mihomo 和 ProxyLane 的 Windows x64 二进制。
-3. 运行 `npm run tauri -- dev`，可在 **内核** 页点击 **启动内核**，或在 **应用** 页直接点击任一应用的 **代理启动**（按需自动拉起内核）。
+---
 
-## 内核、分流与常驻设置
+## 为什么做 AgentProxyHub
 
-应用级配置独立保存在 `%APPDATA%\AgentProxyHub\settings.json`（旧版 `config.yaml` 中的订阅链接会在首次升级时自动迁移）：
+在 Windows 上同时使用多个 AI 桌面端、UWP 应用与命令行工具时，传统全局代理通常有三类痛点：
 
-- **端口与链路自检**：可在 **内核** 页修改混合代理端口并点击 **链路自检** 验证 `本地 SOCKS5 端口 → 当前生效节点 → 外网探测` 全链路连通性。
-- **双模式分流与直连白名单**：
-  - 内置放行全部私网段（含 WSL2/Docker `172.16.0.0/12`、Tailscale `100.64.0.0/10`、IPv6 内网及 `.local`/`.lan`/`.internal`），采用无污染 DNS 与 HTTP/TLS Sniffer，内核重启不会污染已打开应用的 DNS 缓存。
-  - 支持在 **全局代理（仅内网与白名单直连）** 与 **绕过中国大陆域名与 IP**（内置离线开发镜像规则 + 本地种子 `rule-providers`）之间切换，并可按行配置自定义直连域名或 IP 段。
-- **守护自愈与自启**：内核运行期若意外退出，后台看门狗会自动按指数退避重启并恢复原混合端口与选中节点；可选开启 **开机静默自启到系统托盘** 与 **打开软件时自动启动代理内核**（默认均关闭）。
+- **TUN / 系统代理污染面大**：一开全局代理，公司内网、Docker / WSL2、Tailscale、国内开发镜像与普通办公软件全受牵连。
+- **不同 AI 客户端代理机制割裂**：Chromium/Electron 系、UWP/Store 打包应用（如 Codex）、拒绝 `--proxy-server` 参数的应用（如 Gemini Desktop）、以及需要原生账号登录与沙箱保护的 Chrome，单一注入方案很难全部兼容。
+- **自动测速假阳性**：普通 `gstatic/generate_204` 测速无法识别“通用能通、但对 `gemini.google.com` 超时黑洞”的上游节点，导致反复断连。
 
-## 订阅与节点
+AgentProxyHub 将 **本地受控 `mihomo` 内核** 与 **按应用分型的进程级代理调度（`ProxyLane` / 原生浏览器参数 / UWP AUMID 激活）** 封装为一个独立桌面应用，把代理边界严格收敛到受控进程树内。
 
-在 **节点** 页粘贴 Mihomo 订阅链接并点击 **保存订阅**。内核运行时会立即热重载，停止时则等下次启动加载。手动切换具体节点或切回 **Agent-Auto** 后，所选节点会自动持久化并在下次启动或热重载后恢复。
+---
 
-## Agent 控制台与生命周期保护
+## 架构总览
 
-配置保存在 `%APPDATA%\AgentProxyHub\agents.json`，所有受控应用共享单一 `ProxyLane` 宿主（自动开启子进程代理以覆盖 Electron 网络服务与 CLI 子命令）：
+```mermaid
+flowchart LR
+    UI["AgentProxyHub\n(Tauri v2 · Rust + React)"]
+    CORE["mihomo 内核\n混合代理 127.0.0.1:10818\n随机高位控制端口 (避让 9090)"]
+    PL["ProxyLane64 共享宿主\n(SILENT_BREAKAWAY_OK)"]
 
-- **浏览器独立配置共存**：Chrome / Edge / Brave 默认启用独立 `--user-data-dir`（位于 `%APPDATA%\AgentProxyHub\browser-profiles\<id>`），无需关闭日常直连浏览器即可同时多开受控代理浏览器。
-- **单实例冲突接管**：单实例桌面应用若已有非托管进程在运行，点击启动会弹窗支持一键发送 `WM_CLOSE` 优雅关闭旧实例并由代理重启。
-- **UWP 原生打包注入**：UWP / Microsoft Store 应用自动解析 `AUMID` 并通过 `ProxyLane --packaged --run <AUMID>` 激活注入，可配合 **添加 UWP 回环豁免** 使用。
-- **实时代理命中状态**：运行中的应用卡片实时关联进程树连接流，展示 **代理已命中 · 活跃 / 累计连接数**。
-- **防连坐与安全退出**：`ProxyLane` 宿主启用 `JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK`，管理器意外崩溃绝不强杀用户正在编辑的 IDE；停止应用优先发送 `WM_CLOSE` 优雅关闭；点击托盘 **彻底退出** 若仍有托管应用在跑，会弹窗供用户选择「优雅关闭应用并退出」或「仅退出代理（保留应用）」。二次双击桌面图标会自动唤醒托盘中的已有主窗口。
+    UI -->|"守护自愈 / 热重载 / 实时监控"| CORE
+    UI -->|"按应用类型调度启动"| PL
+    UI -->|"原生直启 (--proxy-server)"| CHROME["Chrome / Edge / Brave"]
 
-## 验证与打包
+    PL -->|"Hook 子进程 + SOCKS5"| APPS["Antigravity / Claude / Gemini\nCodex (UWP AUMID) / PowerShell"]
 
-- `npm run build` 检查 TypeScript 并构建前端生产资源。
-- `cargo test --manifest-path src-tauri/Cargo.toml` 运行 Rust 单元测试。
-- `npm run tauri -- build --debug --no-bundle` 构建可独立运行的调试程序。
-- `npm run tauri -- build --config src-tauri/tauri.bundle.conf.json` 构建带 mihomo 和 ProxyLane 的 Windows x64 安装包。
+    CHROME -->|"HTTP/SOCKS5"| CORE
+    APPS -->|"SOCKS5 + 远程 DNS"| CORE
+    CORE -->|"私网 / WSL2 / Tailscale / 白名单"| DIRECT["DIRECT 直连"]
+    CORE -->|"UDP/443 QUIC"| REJECT["REJECT (回退 TCP/HTTP2)"]
+    CORE -->|"统一出口 Agent-Select\n(Agent-Auto 按 Gemini 探测)"| SUB["订阅节点"]
+```
 
-## GitHub 发布
+---
 
-按 [sidecar 说明](src-tauri/binaries/README.md) 准备二进制。在 Windows PowerShell 运行 `./scripts/release.ps1` 构建 Windows x64 NSIS 安装包和 `.sha256` 校验文件；发版时同步更新 `package.json`、`src-tauri/Cargo.toml`、`src-tauri/tauri.conf.json` 及锁文件后执行 `./scripts/release.ps1 -Publish`。
+## 核心特性
+
+- **零侵入系统环境**：`TUN` 默认关闭，不修改 Windows 系统代理，仅监听回环地址 `127.0.0.1:10818`（支持自定义并持久化）；控制接口自动分配本机空闲高位端口，避免与本机已有 Clash / Mihomo 默认 `9090` 冲突。
+- **统一出口 IP 的 Gemini 感知自动选路**：`Agent-Auto` 主动以 `https://gemini.google.com/robots.txt`（`expected-status: 200`、`lazy: false`）测速，自动淘汰对 Gemini 黑洞的上游节点，同时保持 `accounts.google.com`、`www.google.com` 与 `gemini.google.com` 共用同一出口 IP，避免触发 Google 跨子域名 IP 不一致风控（`/sorry/index`）。
+- **双维度节点测速与链路自检**：节点页同时展示 **通用延迟（`gstatic`）** 与 **Gemini 延迟**；内核页一键「链路自检」验证 `本地 SOCKS5 握手 → 当前生效节点 → 通用 & Gemini 双探测`。
+- **双模式分流与完整私网保护**：内置放行私网段（含 WSL2 / Docker `172.16.0.0/12`、Tailscale `100.64.0.0/10`、IPv6 私网及 `.local`/`.lan`/`.internal`），支持在 **全局代理（仅内网与白名单直连）** 与 **绕过中国大陆域名与 IP** 之间切换，并支持自定义直连域名/网段。
+- **防连坐生命周期保护**：
+  - `ProxyLane` 宿主启用 `JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK`，管理器意外退出绝不强杀正在编辑的 IDE；
+  - 停止应用优先发送 `WM_CLOSE` 优雅关闭；
+  - 托盘「彻底退出」时若仍有托管应用在运行，提供「优雅关闭应用并退出」或「仅退出代理（保留应用）」二选一确认；
+  - `mihomo` 意外退出时后台看门狗按指数退避自动拉起并恢复原端口与记忆节点。
+
+---
+
+## 应用兼容策略
+
+| 目标应用 | 启动与代理方式 | 关键适配细节 |
+| :--- | :--- | :--- |
+| **Antigravity / Claude / VS Code 等 Electron 应用** | `ProxyLane` 共享宿主 + `--proxy-server` | 自动代理子进程树（覆盖语言服务器与终端子命令），并清理遗留系统 `ALL_PROXY` 干扰 |
+| **Gemini Desktop** | `ProxyLane` 共享宿主 + `--disable-quic` | 不注入 Gemini 拒绝的 `--proxy-server` 参数；配合 `UDP/443 REJECT` 规避 QUIC 超时 |
+| **Codex Desktop (UWP / Store)** | `ProxyLane --packaged --run <AUMID>` | 自动解析 AppX Manifest 与 `AUMID`，内置一键添加 UWP 回环豁免辅助 |
+| **Chrome / Edge / Brave** | 原生直启（`--proxy-server` + `--disable-quic`） | 避免 DLL 注入破坏新版 Chrome 沙箱与 App-Bound Encryption 登录；可选开启独立 `--user-data-dir` 与直连浏览器多开共存 |
+| **AI CLI 终端 (PowerShell / wt)** | `ProxyLane` + 环境变量注入 | 允许同时多开多个独立代理终端窗口 |
+
+---
+
+## 快速上手
+
+### 1. 下载安装（推荐普通用户）
+
+1. 前往 [GitHub Releases](https://github.com/UDisLying/AgentProxyHub/releases/latest) 下载 `AgentProxyHub_<version>_x64-setup.exe` 与同名 `.sha256` 校验文件。
+2. （可选）在 PowerShell 中校验安装包完整性：
+   ```powershell
+   Get-FileHash .\AgentProxyHub_2.1.2_x64-setup.exe -Algorithm SHA256
+   Get-Content .\AgentProxyHub_2.1.2_x64-setup.exe.sha256
+   ```
+3. 运行安装程序（内置已校验 SHA-256 的 `mihomo` 与 `ProxyLane` 组件，无需额外下载内核）。
+
+### 2. 三步启用
+
+1. 打开 **节点** 页，粘贴你的 Mihomo / Clash 订阅链接并点击 **保存订阅**。
+2. 在 **内核** 页点击 **启动内核**，可点 **链路自检** 确认通用链路与 Gemini 链路均畅通。
+3. 在 **应用** 页自动扫描本机已安装的 AI Agent（或手动添加 `.exe` / UWP 应用），点击 **代理启动** 即可在实时监控中看到该应用的代理命中连接数。
+
+> 运行时配置文件保存在 `%APPDATA%\AgentProxyHub\`（含 `settings.json`、`agents.json`、`config.yaml`）。
+
+---
+
+## 从源码构建
+
+环境要求：Windows 10/11 x64、Node.js 20.19+ 或 22.12+、Rust MSVC 工具链、Visual Studio C++ Build Tools 与 WebView2。
+
+1. 安装依赖：
+   ```powershell
+   npm ci
+   ```
+2. 按 [src-tauri/binaries/README.md](src-tauri/binaries/README.md) 放置对应版本与 SHA-256 的 `mihomo` 和 `ProxyLane` Windows x64 二进制。
+3. 常用开发与验证命令：
+   ```powershell
+   # 开发模式启动
+   npm run tauri -- dev
+
+   # 前端类型检查与构建
+   npm run build
+
+   # Rust 单元测试
+   cargo test --locked --manifest-path src-tauri/Cargo.toml
+
+   # 构建带 sidecar 的 Windows x64 NSIS 安装包
+   ./scripts/release.ps1
+   ```
+
+---
+
+## 安全与隐私说明
+
+- 代理混合端口与内部控制接口均绑定 `127.0.0.1`，不向局域网暴露；控制接口使用每次启动随机生成的 256-bit Bearer Secret。
+- 监控页与错误提示会对订阅 URL、凭据与敏感查询参数自动脱敏。
+- 本地运行数据保存在用户目录 `%APPDATA%\AgentProxyHub\`，不上传任何遥测数据。
+
+---
+
+## 开源协议与致谢
+
+- 本项目自身源代码采用 [MIT License](LICENSE) 开源。
+- 预构建 Windows 安装包以独立外部可执行文件形式随附以下上游组件（详见 [src-tauri/licenses/THIRD-PARTY-NOTICES.txt](src-tauri/licenses/THIRD-PARTY-NOTICES.txt)）：
+  - [MetaCubeX/mihomo](https://github.com/MetaCubeX/mihomo)（GPL-3.0）
+  - [threatexpert/ProxyLane](https://github.com/threatexpert/ProxyLane)（MIT）
