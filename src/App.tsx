@@ -42,6 +42,7 @@ import {
   onTrayOpenUpdate,
   onUpdateStateChanged,
   openReleasePage,
+  setInstallOnExit,
   skipUpdateVersion,
   type UpdateState,
 } from "./api/updater";
@@ -398,6 +399,16 @@ export default function App() {
     }
   }
 
+  async function handleToggleInstallOnExit(enabled: boolean) {
+    setUpdateError("");
+    try {
+      const next = await setInstallOnExit(enabled);
+      setUpdateState(next);
+    } catch (cause) {
+      setUpdateError(String(cause));
+    }
+  }
+
   async function handleOpenRelease(url: string) {
     try {
       await openReleasePage(url);
@@ -570,14 +581,23 @@ export default function App() {
                   </>
                 )}
                 {updatePhase === "readyToInstall" && (
-                  <button
-                    type="button"
-                    className={primaryBtn}
-                    onClick={() => void handleInstallUpdateClick()}
-                  >
-                    <RefreshCw size={16} aria-hidden />
-                    立即安装并重启
-                  </button>
+                  <>
+                    <button
+                      type="button"
+                      className={secondaryBtn}
+                      onClick={() => void handleToggleInstallOnExit(!updateState?.installOnExit)}
+                    >
+                      {updateState?.installOnExit ? "已设为退出时安装" : "退出时自动安装"}
+                    </button>
+                    <button
+                      type="button"
+                      className={primaryBtn}
+                      onClick={() => void handleInstallUpdateClick()}
+                    >
+                      <RefreshCw size={16} aria-hidden />
+                      立即重启并更新
+                    </button>
+                  </>
                 )}
                 {updatePhase === "installing" && (
                   <span className="text-sm font-medium text-accent" role="status">
@@ -908,14 +928,23 @@ export default function App() {
                     </button>
                   )}
                   {updatePhase === "readyToInstall" && activeUpdate && (
-                    <button
-                      type="button"
-                      className={primaryBtn}
-                      onClick={() => void handleInstallUpdateClick()}
-                    >
-                      <RefreshCw size={16} aria-hidden />
-                      立即安装 v{activeUpdate.version}
-                    </button>
+                    <>
+                      <button
+                        type="button"
+                        className={secondaryBtn}
+                        onClick={() => void handleToggleInstallOnExit(!updateState?.installOnExit)}
+                      >
+                        {updateState?.installOnExit ? "已设为退出时安装" : "退出时自动安装"}
+                      </button>
+                      <button
+                        type="button"
+                        className={primaryBtn}
+                        onClick={() => void handleInstallUpdateClick()}
+                      >
+                        <RefreshCw size={16} aria-hidden />
+                        立即重启并更新 v{activeUpdate.version}
+                      </button>
+                    </>
                   )}
                 </div>
               </div>
@@ -980,7 +1009,9 @@ export default function App() {
                   role="status"
                 >
                   <CheckCircle2 size={16} className="shrink-0" aria-hidden />
-                  v{activeUpdate.version} 已下载并通过数字签名校验，点击「立即安装」即可原地升级并重启。
+                  {updateState?.installOnExit
+                    ? `v${activeUpdate.version} 已下载并验签，已安排在彻底退出 AgentProxyHub 时后台静默安装（也可随时点击「立即重启并更新」）。`
+                    : `v${activeUpdate.version} 已下载并通过数字签名校验。点击「立即重启并更新」将自动退出并完成无锁升级，无需手动关闭应用。`}
                 </p>
               )}
 
@@ -1099,7 +1130,7 @@ export default function App() {
           </ul>
         )}
         <p className="text-xs leading-relaxed text-amber-900">
-          选择「保留应用并更新」不会关闭已打开的 IDE 或浏览器；安装期间代理会短暂中断数秒，新版重启后将自动恢复代理内核。若新版更新了 ProxyLane 组件，建议选择「优雅关闭应用并更新」。
+          AgentProxyHub 将自动退出并完成无锁升级。选择「保留已启动的 Agent 并更新」不会关闭已打开的 IDE 或浏览器，仅代理短暂中断数秒并在新版重启后自动恢复；若新版更新了 ProxyLane 组件，建议选择「关闭已启动的 Agent 并更新」。
         </p>
         <div className="mt-5 flex flex-wrap justify-end gap-2">
           <form method="dialog">
@@ -1119,7 +1150,7 @@ export default function App() {
             className={secondaryBtn}
             onClick={() => void executeInstall("gracefulCloseAll")}
           >
-            {installingMode === "gracefulCloseAll" ? "正在关闭应用…" : "优雅关闭应用并更新"}
+            {installingMode === "gracefulCloseAll" ? "正在关闭 Agent…" : "关闭已启动的 Agent 并更新"}
           </button>
           <button
             type="button"
@@ -1127,7 +1158,7 @@ export default function App() {
             className={primaryBtn}
             onClick={() => void executeInstall("proxyOnly")}
           >
-            {installingMode === "proxyOnly" ? "正在拉起安装程序…" : "保留应用并更新（推荐）"}
+            {installingMode === "proxyOnly" ? "正在退出并移交更新器…" : "保留已启动的 Agent 并更新（推荐）"}
           </button>
         </div>
       </dialog>

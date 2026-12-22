@@ -3,20 +3,32 @@ use crate::{
     settings,
     single_instance::SingleInstanceHolder,
     tray::{self, ShutdownMode},
+    update_handoff::{
+        clear_pending_artifacts, consume_install_result, now_unix_secs, pending_dir,
+        read_pending_record, sha256_bytes, sha256_file, write_pending_record, HandoffMode,
+        PendingUpdateRecord, HELPER_EXE_NAME,
+    },
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    fs,
+    env, fs,
     io::{self, Write},
-    path::Path,
+    os::windows::process::CommandExt,
+    path::{Path, PathBuf},
+    process::Command,
     ptr::{null, null_mut},
     sync::{Arc, Mutex},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
 use tauri::{ipc::Channel, AppHandle, Emitter, Manager, Url};
 use tauri_plugin_updater::{Error as UpdaterError, Update, UpdaterExt};
 use tempfile::NamedTempFile;
-use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
+use windows_sys::Win32::{
+    System::Threading::{
+        CREATE_BREAKAWAY_FROM_JOB, CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, DETACHED_PROCESS,
+    },
+    UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL},
+};
 
 pub const RELEASES_URL: &str = "https://github.com/UDisLying/AgentProxyHub/releases";
 const RELEASE_TAG_URL_PREFIX: &str = "https://github.com/UDisLying/AgentProxyHub/releases/tag/v";
@@ -71,6 +83,7 @@ pub struct UpdateState {
     pub update: Option<UpdateMetadata>,
     pub downloaded_bytes: u64,
     pub total_bytes: Option<u64>,
+    pub install_on_exit: bool,
     pub error: Option<String>,
     pub skipped_version: Option<String>,
     pub releases_url: String,
@@ -94,10 +107,18 @@ pub struct UpdateResumeMarker {
     pub created_at: u64,
 }
 
+#[derive(Clone, Debug)]
+struct StagedInstaller {
+    path: PathBuf,
+    sha256: String,
+    size_bytes: u64,
+}
+
 struct PendingUpdate {
-    update: Update,
+    update: Option<Update>,
     metadata: UpdateMetadata,
-    bytes: Option<Arc<Vec<u8>>>,
+    staged: Option<StagedInstaller>,
+    install_on_exit: bool,
 }
 
 struct InnerState {
@@ -130,6 +151,81 @@ pub struct UpdateManager {
 }
 
 impl UpdateManager {
+    /// Restores any previously downloaded & verified installer from disk and consumes
+    /// a failure result written by `aph-updater` if the last install attempt failed.
+    pub fn restore_from_disk(&self, app: &AppHandle) {
+        let Ok(dir) = crate::data_dir(app) else {
+            return;
+        };
+        let current_version = app.package_info().version.to_string();
+        let last_result = consume_install_result(&dir);
+
+        let restored_record = read_pending_record(&dir).and_then(|record| {
+            if record.version == current_version {
+                clear_pending_artifacts(&dir);
+                return None;
+            }
+            let path = PathBuf::from(&record.installer_path);
+            if !path.is_file() {
+                clear_pending_artifacts(&dir);
+                return None;
+            }
+            match sha256_file(&path) {
+                Ok(hash) if hash.eq_ignore_ascii_case(&record.sha256) => Some((record, path)),
+                _ => {
+                    clear_pending_artifacts(&dir);
+                    None
+                }
+            }
+        });
+
+        let mut changed = false;
+        if let Ok(mut guard) = self.inner.lock() {
+            if let Some((record, path)) = restored_record {
+                let size_bytes = record.size_bytes;
+                guard.pending = Some(PendingUpdate {
+                    update: None,
+                    metadata: UpdateMetadata {
+                        version: record.version,
+                        current_version: current_version.clone(),
+                        pub_date: record.pub_date,
+                        notes: record.notes,
+                        network_route: UpdateNetworkRoute::Direct,
+                        release_url: record.release_url,
+                    },
+                    staged: Some(StagedInstaller {
+                        path,
+                        sha256: record.sha256,
+                        size_bytes,
+                    }),
+                    install_on_exit: record.install_on_exit,
+                });
+                guard.downloaded_bytes = size_bytes;
+                guard.total_bytes = Some(size_bytes);
+                guard.phase = UpdatePhase::ReadyToInstall;
+                changed = true;
+            }
+
+            if let Some(res) = last_result {
+                if res.version != current_version {
+                    guard.error = Some(format!(
+                        "上次安装 v{} 未完成：{}（安装日志：{}）",
+                        res.version, res.message, res.log_path
+                    ));
+                    if guard.pending.is_none() {
+                        guard.phase = UpdatePhase::Error;
+                    }
+                    changed = true;
+                }
+            }
+        }
+
+        if changed {
+            self.emit_state(app);
+            tray::refresh(app);
+        }
+    }
+
     pub fn snapshot(&self, app: &AppHandle) -> UpdateState {
         let current_version = app.package_info().version.to_string();
         let pubkey_configured = is_pubkey_configured(app);
@@ -151,6 +247,10 @@ impl UpdateManager {
                 update: state.pending.as_ref().map(|p| p.metadata.clone()),
                 downloaded_bytes: state.downloaded_bytes,
                 total_bytes: state.total_bytes,
+                install_on_exit: state
+                    .pending
+                    .as_ref()
+                    .is_some_and(|p| p.staged.is_some() && p.install_on_exit),
                 error: state.error.clone(),
                 skipped_version: state
                     .skipped_version
@@ -167,6 +267,7 @@ impl UpdateManager {
                 update: None,
                 downloaded_bytes: 0,
                 total_bytes: None,
+                install_on_exit: false,
                 error: Some("更新器状态锁异常。".to_owned()),
                 skipped_version: persisted.and_then(|s| s.skipped_update_version),
                 releases_url: RELEASES_URL.to_owned(),
@@ -191,6 +292,16 @@ impl UpdateManager {
             return None;
         }
         Some(pending.metadata.version.clone())
+    }
+
+    pub fn install_on_exit_version_for_tray(&self) -> Option<String> {
+        let guard = self.inner.lock().ok()?;
+        let pending = guard.pending.as_ref()?;
+        if pending.staged.is_some() && pending.install_on_exit {
+            Some(pending.metadata.version.clone())
+        } else {
+            None
+        }
     }
 
     pub async fn check(&self, app: &AppHandle, manual: bool) -> Result<UpdateState, String> {
@@ -250,24 +361,41 @@ impl UpdateManager {
                 if manual && next_skipped.as_deref() == Some(version.as_str()) {
                     next_skipped = None;
                 }
-                let _ = persist_check_metadata(&dir, checked_at, manual.then_some(next_skipped.clone()));
+                let _ = persist_check_metadata(
+                    &dir,
+                    checked_at,
+                    manual.then_some(next_skipped.clone()),
+                );
 
                 {
                     let mut guard = self.inner.lock().map_err(|err| err.to_string())?;
-                    let keep_cached = guard.pending.as_ref().is_some_and(|prev| {
-                        prev.metadata.version == metadata.version && prev.bytes.is_some()
+                    let keep_staged = guard.pending.as_ref().is_some_and(|prev| {
+                        prev.metadata.version == metadata.version
+                            && prev
+                                .staged
+                                .as_ref()
+                                .is_some_and(|staged| staged.path.is_file())
                     });
-                    if keep_cached {
-                        if let Some(prev) = guard.pending.as_mut() {
+                    if keep_staged {
+                        let staged_size = if let Some(prev) = guard.pending.as_mut() {
                             prev.metadata = metadata;
-                            prev.update = update;
+                            prev.update = Some(update);
+                            prev.staged.as_ref().map(|s| s.size_bytes)
+                        } else {
+                            None
+                        };
+                        if let Some(size) = staged_size {
+                            guard.downloaded_bytes = size;
+                            guard.total_bytes = Some(size);
                         }
                         guard.phase = UpdatePhase::ReadyToInstall;
                     } else {
+                        clear_pending_artifacts(&dir);
                         guard.pending = Some(PendingUpdate {
-                            update,
+                            update: Some(update),
                             metadata,
-                            bytes: None,
+                            staged: None,
+                            install_on_exit: false,
                         });
                         guard.downloaded_bytes = 0;
                         guard.total_bytes = None;
@@ -284,6 +412,7 @@ impl UpdateManager {
             }
             Ok(None) => {
                 let _ = persist_check_metadata(&dir, checked_at, None);
+                clear_pending_artifacts(&dir);
                 {
                     let mut guard = self.inner.lock().map_err(|err| err.to_string())?;
                     guard.phase = UpdatePhase::UpToDate;
@@ -301,7 +430,13 @@ impl UpdateManager {
             Err(message) => {
                 {
                     let mut guard = self.inner.lock().map_err(|err| err.to_string())?;
-                    guard.phase = if manual {
+                    let has_staged = guard
+                        .pending
+                        .as_ref()
+                        .is_some_and(|p| p.staged.as_ref().is_some_and(|s| s.path.is_file()));
+                    guard.phase = if has_staged {
+                        UpdatePhase::ReadyToInstall
+                    } else if manual {
                         UpdatePhase::Error
                     } else {
                         UpdatePhase::Idle
@@ -335,7 +470,7 @@ impl UpdateManager {
             );
         }
 
-        let mut target_update = {
+        let (mut target_update, metadata_snapshot) = {
             let mut guard = self.inner.lock().map_err(|err| err.to_string())?;
             if guard.phase == UpdatePhase::Downloading {
                 return Err("正在下载更新，请稍候。".to_owned());
@@ -343,16 +478,18 @@ impl UpdateManager {
             if guard.phase == UpdatePhase::Installing {
                 return Err("正在安装更新，请勿重复操作。".to_owned());
             }
-            let (already_cached_len, cloned_update) = {
+            let (already_staged_len, cloned_update, metadata) = {
                 let Some(pending) = guard.pending.as_ref() else {
                     return Err("当前没有可下载的更新，请先检查更新。".to_owned());
                 };
-                (
-                    pending.bytes.as_ref().map(|b| b.len() as u64),
-                    pending.update.clone(),
-                )
+                let staged_len = pending
+                    .staged
+                    .as_ref()
+                    .filter(|s| s.path.is_file())
+                    .map(|s| s.size_bytes);
+                (staged_len, pending.update.clone(), pending.metadata.clone())
             };
-            if let Some(total) = already_cached_len {
+            if let Some(total) = already_staged_len {
                 guard.phase = UpdatePhase::ReadyToInstall;
                 let _ = on_progress.send(UpdateProgressEvent {
                     downloaded_bytes: total,
@@ -362,11 +499,14 @@ impl UpdateManager {
                 drop(guard);
                 return Ok(self.snapshot(app));
             }
+            let Some(update) = cloned_update else {
+                return Err("更新元数据已失效，请重新点击检查更新。".to_owned());
+            };
             guard.phase = UpdatePhase::Downloading;
             guard.downloaded_bytes = 0;
             guard.total_bytes = None;
             guard.error = None;
-            cloned_update
+            (update, metadata)
         };
         self.emit_state(app);
 
@@ -374,46 +514,96 @@ impl UpdateManager {
         let local_proxy_port = resolve_local_proxy_port(app);
 
         let download_result = run_dual_path_download(
-            target_update,
+            target_update.clone(),
             local_proxy_port,
             &self.inner,
             &on_progress,
         )
         .await;
 
-        match download_result {
-            Ok((bytes, route)) => {
-                let total = bytes.len() as u64;
-                {
-                    let mut guard = self.inner.lock().map_err(|err| err.to_string())?;
-                    if let Some(pending) = guard.pending.as_mut() {
-                        pending.bytes = Some(Arc::new(bytes));
-                        pending.metadata.network_route = route;
-                    }
-                    guard.downloaded_bytes = total;
-                    guard.total_bytes = Some(total);
-                    guard.phase = UpdatePhase::ReadyToInstall;
-                    guard.error = None;
-                }
-                let _ = on_progress.send(UpdateProgressEvent {
-                    downloaded_bytes: total,
-                    total_bytes: Some(total),
-                    finished: true,
-                });
-                let snapshot = self.snapshot(app);
-                self.emit_state(app);
-                Ok(snapshot)
-            }
+        let (bytes, route) = match download_result {
+            Ok(result) => result,
             Err(message) => {
-                {
-                    let mut guard = self.inner.lock().map_err(|err| err.to_string())?;
+                if let Ok(mut guard) = self.inner.lock() {
                     guard.phase = UpdatePhase::Error;
                     guard.error = Some(message.clone());
                 }
                 self.emit_state(app);
-                Err(message)
+                return Err(message);
             }
+        };
+
+        // Verify cryptographic Minisign signature immediately after download, before staging on disk.
+        if let Err(err) = target_update.verify(&bytes) {
+            let message = format_updater_error(&err, None);
+            if let Ok(mut guard) = self.inner.lock() {
+                guard.phase = UpdatePhase::Error;
+                guard.error = Some(message.clone());
+            }
+            self.emit_state(app);
+            return Err(message);
         }
+
+        let dir = crate::data_dir(app)?;
+        let staged = match stage_verified_installer(&dir, &metadata_snapshot, &bytes) {
+            Ok(staged) => staged,
+            Err(err) => {
+                let message = format!("保存已验签更新包到本地缓存失败：{err}");
+                if let Ok(mut guard) = self.inner.lock() {
+                    guard.phase = UpdatePhase::Error;
+                    guard.error = Some(message.clone());
+                }
+                self.emit_state(app);
+                return Err(message);
+            }
+        };
+
+        let total = staged.size_bytes;
+        {
+            let mut guard = self.inner.lock().map_err(|err| err.to_string())?;
+            if let Some(pending) = guard.pending.as_mut() {
+                pending.staged = Some(staged);
+                pending.metadata.network_route = route;
+                pending.install_on_exit = false;
+            }
+            guard.downloaded_bytes = total;
+            guard.total_bytes = Some(total);
+            guard.phase = UpdatePhase::ReadyToInstall;
+            guard.error = None;
+        }
+        let _ = on_progress.send(UpdateProgressEvent {
+            downloaded_bytes: total,
+            total_bytes: Some(total),
+            finished: true,
+        });
+        let snapshot = self.snapshot(app);
+        self.emit_state(app);
+        tray::refresh(app);
+        Ok(snapshot)
+    }
+
+    pub fn set_install_on_exit(&self, app: &AppHandle, enabled: bool) -> Result<UpdateState, String> {
+        let dir = crate::data_dir(app)?;
+        {
+            let mut guard = self.inner.lock().map_err(|err| err.to_string())?;
+            let Some(pending) = guard.pending.as_mut() else {
+                return Err("当前没有已下载就绪的更新包。".to_owned());
+            };
+            if pending.staged.is_none() {
+                return Err("更新包尚未下载完成，请先下载更新。".to_owned());
+            }
+            pending.install_on_exit = enabled;
+        }
+
+        if let Some(mut record) = read_pending_record(&dir) {
+            record.install_on_exit = enabled;
+            let _ = write_pending_record(&dir, &record);
+        }
+
+        let snapshot = self.snapshot(app);
+        self.emit_state(app);
+        tray::refresh(app);
+        Ok(snapshot)
     }
 
     pub async fn install(&self, app: &AppHandle, mode: ShutdownMode) -> Result<(), String> {
@@ -425,46 +615,47 @@ impl UpdateManager {
             );
         }
 
-        let (update, bytes, target_version) = {
+        let (staged, target_version) = {
             let mut guard = self.inner.lock().map_err(|err| err.to_string())?;
             if guard.phase == UpdatePhase::Installing {
                 return Err("正在安装更新，请稍候。".to_owned());
             }
-            let (cloned_update, bytes, version) = {
+            let (staged, version) = {
                 let Some(pending) = guard.pending.as_ref() else {
                     return Err("未找到已下载的更新包，请重新检查并下载。".to_owned());
                 };
-                let Some(bytes) = pending.bytes.clone() else {
+                let Some(staged) = pending.staged.clone() else {
                     return Err("更新包尚未下载完成，请先下载更新。".to_owned());
                 };
-                (
-                    pending.update.clone(),
-                    bytes,
-                    pending.metadata.version.clone(),
-                )
+                (staged, pending.metadata.version.clone())
             };
             guard.phase = UpdatePhase::Installing;
             guard.error = None;
-            (cloned_update, bytes, version)
+            (staged, version)
         };
         self.emit_state(app);
 
-        // Step 1: Verify cryptographic signature BEFORE disrupting running proxy or agents.
-        if let Err(err) = update.verify(&bytes) {
-            let message = format_updater_error(&err, None);
-            if let Ok(mut guard) = self.inner.lock() {
-                if let Some(pending) = guard.pending.as_mut() {
-                    pending.bytes = None;
+        // Step 1: Verify staged installer integrity & helper availability BEFORE disrupting proxy.
+        let dir = crate::data_dir(app)?;
+        let current_exe = env::current_exe().map_err(|err| format!("无法获取当前程序路径：{err}"))?;
+        let verify_res = verify_staged_and_prepare_helper(&staged, &current_exe);
+        let temp_helper_path = match verify_res {
+            Ok(path) => path,
+            Err(message) => {
+                if let Ok(mut guard) = self.inner.lock() {
+                    guard.phase = if staged.path.is_file() {
+                        UpdatePhase::ReadyToInstall
+                    } else {
+                        UpdatePhase::Error
+                    };
+                    guard.error = Some(message.clone());
                 }
-                guard.phase = UpdatePhase::Error;
-                guard.error = Some(message.clone());
+                self.emit_state(app);
+                return Err(message);
             }
-            self.emit_state(app);
-            return Err(message);
-        }
+        };
 
         // Step 2: Persist one-shot post-update restore marker if core is running.
-        let dir = crate::data_dir(app)?;
         let core_was_running = app
             .state::<CoreManager>()
             .status()
@@ -474,44 +665,93 @@ impl UpdateManager {
             resume_core: core_was_running,
             show_window: true,
             from_version: app.package_info().version.to_string(),
-            to_version: target_version,
+            to_version: target_version.clone(),
             created_at: now_unix_secs(),
         };
         let _ = write_resume_marker(&dir, &marker);
 
-        // Step 3: Stop monitor, optional managed agents, ProxyLane host, and mihomo core
-        // to unlock all executables in the installation directory.
+        // Step 3: Stop sidecars, release single-instance mutex, spawn detached aph-updater,
+        // and exit cleanly so aph-updater waits for this PID to vanish before invoking NSIS.
         let app_for_install = app.clone();
-        let dir_for_cleanup = dir.clone();
+        let dir_for_handoff = dir.clone();
         let install_res = tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
             if let Err(err) = tray::shutdown_for_update(&app_for_install, mode) {
-                remove_resume_marker(&dir_for_cleanup);
+                remove_resume_marker(&dir_for_handoff);
                 return Err(format!("安装前停止服务失败：{err}"));
             }
 
-            // Release the named single-instance mutex right before invoking NSIS so the
-            // relaunched updated process will never race against this exiting process.
             app_for_install.state::<SingleInstanceHolder>().release();
 
-            if let Err(err) = update.install(&*bytes) {
+            if let Err(err) = spawn_detached_helper(
+                &temp_helper_path,
+                std::process::id(),
+                &staged,
+                &current_exe,
+                &dir_for_handoff,
+                &target_version,
+                HandoffMode::ImmediateRestart,
+            ) {
                 tray::restore_running_after_update_failure(&app_for_install);
-                remove_resume_marker(&dir_for_cleanup);
-                return Err(format_updater_error(&err, None));
+                remove_resume_marker(&dir_for_handoff);
+                return Err(format!("启动独立更新交接器失败：{err}"));
             }
-            Ok(())
+
+            // Trigger clean app exit and ensure process terminates promptly so the helper
+            // sees this PID disappear and launches NSIS with zero file locks.
+            app_for_install.exit(0);
+            std::thread::sleep(Duration::from_millis(150));
+            std::process::exit(0);
         })
         .await
         .map_err(|err| err.to_string())?;
 
         if let Err(message) = install_res {
             if let Ok(mut guard) = self.inner.lock() {
-                guard.phase = UpdatePhase::Error;
+                guard.phase = UpdatePhase::ReadyToInstall;
                 guard.error = Some(message.clone());
             }
             self.emit_state(app);
             return Err(message);
         }
         Ok(())
+    }
+
+    /// Called by `tray::execute_shutdown` right before `app.exit(0)` when the user quits normally.
+    /// If "install on exit" was scheduled with a valid staged installer, hands off to `aph-updater`
+    /// in silent mode so the update installs cleanly after the process exits.
+    pub fn launch_install_on_exit_if_scheduled(&self, app: &AppHandle) {
+        let Some((staged, version)) = (|| {
+            let guard = self.inner.lock().ok()?;
+            let pending = guard.pending.as_ref()?;
+            if !pending.install_on_exit {
+                return None;
+            }
+            let staged = pending.staged.clone()?;
+            Some((staged, pending.metadata.version.clone()))
+        })() else {
+            return;
+        };
+
+        let Ok(dir) = crate::data_dir(app) else {
+            return;
+        };
+        let Ok(current_exe) = env::current_exe() else {
+            return;
+        };
+        let Ok(temp_helper) = verify_staged_and_prepare_helper(&staged, &current_exe) else {
+            return;
+        };
+
+        app.state::<SingleInstanceHolder>().release();
+        let _ = spawn_detached_helper(
+            &temp_helper,
+            std::process::id(),
+            &staged,
+            &current_exe,
+            &dir,
+            &version,
+            HandoffMode::SilentOnExit,
+        );
     }
 
     pub fn skip_version(&self, app: &AppHandle, version: String) -> Result<UpdateState, String> {
@@ -578,6 +818,130 @@ fn write_resume_marker(data_dir: &Path, marker: &UpdateResumeMarker) -> io::Resu
 
 fn remove_resume_marker(data_dir: &Path) {
     let _ = fs::remove_file(data_dir.join(RESUME_MARKER_FILE));
+}
+
+fn stage_verified_installer(
+    data_dir: &Path,
+    metadata: &UpdateMetadata,
+    bytes: &[u8],
+) -> io::Result<StagedInstaller> {
+    clear_pending_artifacts(data_dir);
+    let version_dir = pending_dir(data_dir).join(&metadata.version);
+    fs::create_dir_all(&version_dir)?;
+
+    let file_name = format!("AgentProxyHub_{}_x64-setup.exe", metadata.version);
+    let target_path = version_dir.join(file_name);
+
+    let mut temp = NamedTempFile::new_in(&version_dir)?;
+    temp.write_all(bytes)?;
+    temp.as_file().sync_all()?;
+    temp.persist(&target_path).map_err(|err| err.error)?;
+
+    let sha256 = sha256_bytes(bytes);
+    let size_bytes = bytes.len() as u64;
+    let record = PendingUpdateRecord {
+        version: metadata.version.clone(),
+        current_version: metadata.current_version.clone(),
+        installer_path: target_path.to_string_lossy().into_owned(),
+        sha256: sha256.clone(),
+        size_bytes,
+        notes: metadata.notes.clone(),
+        pub_date: metadata.pub_date.clone(),
+        release_url: metadata.release_url.clone(),
+        install_on_exit: false,
+        downloaded_at: now_unix_secs(),
+    };
+    write_pending_record(data_dir, &record)?;
+
+    Ok(StagedInstaller {
+        path: target_path,
+        sha256,
+        size_bytes,
+    })
+}
+
+fn verify_staged_and_prepare_helper(
+    staged: &StagedInstaller,
+    current_exe: &Path,
+) -> Result<PathBuf, String> {
+    if !staged.path.is_file() {
+        return Err("已下载的安装包不存在，请重新检查并下载更新。".to_owned());
+    }
+    let actual_hash = sha256_file(&staged.path)
+        .map_err(|err| format!("读取本地安装包校验和失败：{err}"))?;
+    if !actual_hash.eq_ignore_ascii_case(&staged.sha256) {
+        return Err("本地缓存的安装包校验和不一致，请重新下载更新。".to_owned());
+    }
+
+    let helper_src = find_helper_binary(current_exe).ok_or_else(|| {
+        format!(
+            "未找到更新交接程序（{HELPER_EXE_NAME}），请前往 GitHub Releases 手动下载安装。"
+        )
+    })?;
+
+    let temp_dir = env::temp_dir().join("AgentProxyHub-Updater");
+    fs::create_dir_all(&temp_dir)
+        .map_err(|err| format!("创建临时更新目录失败：{err}"))?;
+    let temp_helper = temp_dir.join(format!(
+        "aph-updater-{}-{}.exe",
+        std::process::id(),
+        now_unix_secs()
+    ));
+    fs::copy(&helper_src, &temp_helper)
+        .map_err(|err| format!("准备更新交接程序失败：{err}"))?;
+    Ok(temp_helper)
+}
+
+fn find_helper_binary(current_exe: &Path) -> Option<PathBuf> {
+    let parent = current_exe.parent()?;
+    let direct = parent.join(HELPER_EXE_NAME);
+    if direct.is_file() {
+        return Some(direct);
+    }
+    None
+}
+
+fn spawn_detached_helper(
+    helper_exe: &Path,
+    wait_pid: u32,
+    staged: &StagedInstaller,
+    app_exe: &Path,
+    data_dir: &Path,
+    version: &str,
+    mode: HandoffMode,
+) -> io::Result<()> {
+    let args = [
+        "--wait-pid".to_owned(),
+        wait_pid.to_string(),
+        "--installer".to_owned(),
+        staged.path.to_string_lossy().into_owned(),
+        "--sha256".to_owned(),
+        staged.sha256.clone(),
+        "--app-exe".to_owned(),
+        app_exe.to_string_lossy().into_owned(),
+        "--data-dir".to_owned(),
+        data_dir.to_string_lossy().into_owned(),
+        "--version".to_owned(),
+        version.to_owned(),
+        "--mode".to_owned(),
+        mode.as_arg().to_owned(),
+    ];
+
+    let flags = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW;
+    let first = Command::new(helper_exe)
+        .args(&args)
+        .creation_flags(flags | CREATE_BREAKAWAY_FROM_JOB)
+        .spawn();
+    match first {
+        Ok(_) => Ok(()),
+        Err(_) => {
+            Command::new(helper_exe)
+                .args(&args)
+                .creation_flags(flags)
+                .spawn()?;
+            Ok(())
+        }
+    }
 }
 
 pub fn open_release_page(url: &str) -> Result<(), String> {
@@ -665,7 +1029,10 @@ async fn run_dual_path_check(
                     Ok(None) => return Ok(None),
                     Err(err) => {
                         if !is_fallback_worthy_error(&err) {
-                            return Err(format_updater_error(&err, Some(UpdateNetworkRoute::LocalProxy)));
+                            return Err(format_updater_error(
+                                &err,
+                                Some(UpdateNetworkRoute::LocalProxy),
+                            ));
                         }
                         proxy_error = Some(format_updater_error(
                             &err,
@@ -721,7 +1088,9 @@ async fn run_dual_path_download(
 
     match download_once(&update, shared_state, on_progress).await {
         Ok(bytes) => Ok((bytes, initial_route)),
-        Err(err) if initial_route == UpdateNetworkRoute::LocalProxy && is_fallback_worthy_error(&err) => {
+        Err(err)
+            if initial_route == UpdateNetworkRoute::LocalProxy && is_fallback_worthy_error(&err) =>
+        {
             let proxy_msg = format_updater_error(&err, Some(UpdateNetworkRoute::LocalProxy));
             update.proxy = None;
             if let Ok(mut guard) = shared_state.lock() {
@@ -731,7 +1100,8 @@ async fn run_dual_path_download(
             match download_once(&update, shared_state, on_progress).await {
                 Ok(bytes) => Ok((bytes, UpdateNetworkRoute::Direct)),
                 Err(direct_err) => {
-                    let direct_msg = format_updater_error(&direct_err, Some(UpdateNetworkRoute::Direct));
+                    let direct_msg =
+                        format_updater_error(&direct_err, Some(UpdateNetworkRoute::Direct));
                     Err(format!(
                         "本地代理与直连下载均失败。代理：{proxy_msg}；直连：{direct_msg}"
                     ))
@@ -753,8 +1123,8 @@ async fn download_once(
         .download(
             |chunk_len, total| {
                 downloaded = downloaded.saturating_add(chunk_len as u64);
-                let should_report =
-                    downloaded.saturating_sub(last_reported) >= 128 * 1024 || total == Some(downloaded);
+                let should_report = downloaded.saturating_sub(last_reported) >= 128 * 1024
+                    || total == Some(downloaded);
                 if should_report {
                     last_reported = downloaded;
                     if let Ok(mut guard) = shared_state.lock() {
@@ -827,13 +1197,6 @@ fn should_auto_check(last_checked_at: Option<u64>, now: u64) -> bool {
     }
 }
 
-fn now_unix_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -867,9 +1230,33 @@ mod tests {
         };
         write_resume_marker(dir.path(), &marker).unwrap();
 
-        let consumed = consume_resume_marker_at(dir.path(), 1_700_000_000 + RESUME_MARKER_TTL_SECS + 1);
+        let consumed =
+            consume_resume_marker_at(dir.path(), 1_700_000_000 + RESUME_MARKER_TTL_SECS + 1);
         assert_eq!(consumed, None);
         assert!(!dir.path().join(RESUME_MARKER_FILE).exists());
+    }
+
+    #[test]
+    fn stage_verified_installer_writes_file_and_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let metadata = UpdateMetadata {
+            version: "2.3.0".into(),
+            current_version: "2.2.1".into(),
+            pub_date: Some("2026-12-22T00:00:00Z".into()),
+            notes: "test notes".into(),
+            network_route: UpdateNetworkRoute::Direct,
+            release_url: format!("{RELEASE_TAG_URL_PREFIX}2.3.0"),
+        };
+        let payload = b"fake-nsis-payload";
+        let staged = stage_verified_installer(dir.path(), &metadata, payload).unwrap();
+        assert!(staged.path.is_file());
+        assert_eq!(staged.size_bytes, payload.len() as u64);
+        assert_eq!(staged.sha256, sha256_bytes(payload));
+
+        let record = read_pending_record(dir.path()).unwrap();
+        assert_eq!(record.version, "2.3.0");
+        assert_eq!(record.sha256, staged.sha256);
+        assert!(!record.install_on_exit);
     }
 
     #[test]
@@ -877,14 +1264,23 @@ mod tests {
         let base = 1_700_000_000;
         assert!(should_auto_check(None, base));
         assert!(!should_auto_check(Some(base), base + 3600));
-        assert!(!should_auto_check(Some(base), base + AUTO_CHECK_INTERVAL_SECS - 1));
-        assert!(should_auto_check(Some(base), base + AUTO_CHECK_INTERVAL_SECS));
+        assert!(!should_auto_check(
+            Some(base),
+            base + AUTO_CHECK_INTERVAL_SECS - 1
+        ));
+        assert!(should_auto_check(
+            Some(base),
+            base + AUTO_CHECK_INTERVAL_SECS
+        ));
     }
 
     #[test]
     fn release_url_validation_only_allows_official_repo_releases() {
         assert!(validate_release_url(RELEASES_URL).is_ok());
-        assert!(validate_release_url("https://github.com/UDisLying/AgentProxyHub/releases/tag/v2.2.0").is_ok());
+        assert!(validate_release_url(
+            "https://github.com/UDisLying/AgentProxyHub/releases/tag/v2.2.0"
+        )
+        .is_ok());
 
         for bad in [
             "https://evil.example.com/releases",

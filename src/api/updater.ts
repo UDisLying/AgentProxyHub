@@ -32,6 +32,7 @@ export interface UpdateState {
   update: UpdateMetadata | null;
   downloadedBytes: number;
   totalBytes: number | null;
+  installOnExit: boolean;
   error: string | null;
   skippedVersion: string | null;
   releasesUrl: string;
@@ -55,6 +56,9 @@ export async function downloadUpdate(onProgress: (event: UpdateProgressEvent) =>
 
 export const installDownloadedUpdate = (mode: ShutdownMode) =>
   invoke<void>("install_downloaded_update", { mode });
+
+export const setInstallOnExit = (enabled: boolean) =>
+  invoke<UpdateState>("set_install_on_exit", { enabled });
 
 export const skipUpdateVersion = (version: string) =>
   invoke<UpdateState>("skip_update_version", { version });

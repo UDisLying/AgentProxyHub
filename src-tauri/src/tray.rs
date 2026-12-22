@@ -150,6 +150,8 @@ pub fn execute_shutdown(app: AppHandle, mode: ShutdownMode) {
         }
         agents.stop_host();
         let _ = app.state::<CoreManager>().stop();
+        app.state::<crate::updater::UpdateManager>()
+            .launch_install_on_exit_if_scheduled(&app);
         app.state::<Shutdown>().0.store(STOPPED, Ordering::Release);
         app.exit(0);
     });
@@ -246,6 +248,11 @@ fn available_update_version(app: &AppHandle) -> Option<String> {
         .and_then(|mgr| mgr.available_version_for_tray())
 }
 
+fn install_on_exit_version(app: &AppHandle) -> Option<String> {
+    app.try_state::<crate::updater::UpdateManager>()
+        .and_then(|mgr| mgr.install_on_exit_version_for_tray())
+}
+
 fn menu(
     app: &AppHandle,
     entries: &[(String, String, bool)],
@@ -288,10 +295,14 @@ fn menu(
         None::<&str>,
     )?)?;
     menu.append(&PredefinedMenuItem::separator(app)?)?;
+    let quit_label = match install_on_exit_version(app) {
+        Some(ver) => format!("彻底退出并安装 v{ver}"),
+        None => "彻底退出".to_owned(),
+    };
     menu.append(&MenuItem::with_id(
         app,
         QUIT,
-        "彻底退出",
+        quit_label,
         true,
         None::<&str>,
     )?)?;

@@ -11,6 +11,7 @@ mod proxylane;
 mod settings;
 mod single_instance;
 mod tray;
+mod update_handoff;
 mod updater;
 mod uwp_helper;
 mod windows_job;
@@ -548,6 +549,15 @@ async fn install_downloaded_update(
 }
 
 #[tauri::command]
+async fn set_install_on_exit(
+    app: AppHandle,
+    enabled: bool,
+) -> Result<updater::UpdateState, String> {
+    app.state::<updater::UpdateManager>()
+        .set_install_on_exit(&app, enabled)
+}
+
+#[tauri::command]
 async fn skip_update_version(
     app: AppHandle,
     version: String,
@@ -638,6 +648,7 @@ pub fn run() {
                 }
             }
 
+            handle.state::<updater::UpdateManager>().restore_from_disk(&handle);
             updater::spawn_startup_auto_check(handle);
             Ok(())
         })
@@ -675,6 +686,7 @@ pub fn run() {
             check_for_updates,
             download_update,
             install_downloaded_update,
+            set_install_on_exit,
             skip_update_version,
             open_release_page,
         ])

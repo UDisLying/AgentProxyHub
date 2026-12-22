@@ -1,11 +1,20 @@
 [package]
 name = "agent-proxy-hub"
-version = "2.2.1"
+version = "2.2.2"
 edition = "2021"
+default-run = "agent-proxy-hub"
 
 [lib]
 name = "agent_proxy_hub"
 crate-type = ["rlib"]
+
+[[bin]]
+name = "agent-proxy-hub"
+path = "src/main.rs"
+
+[[bin]]
+name = "aph-updater"
+path = "src/bin/aph_updater.rs"
 
 [features]
 custom-protocol = ["tauri/custom-protocol"]

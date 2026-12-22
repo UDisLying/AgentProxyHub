@@ -122,6 +122,9 @@ try {
 
     Invoke-Checked 'npm.cmd' @('ci')
     Invoke-Checked 'cargo' @('test', '--locked', '--manifest-path', 'src-tauri/Cargo.toml')
+    Invoke-Checked 'cargo' @('build', '--release', '--locked', '--target', $target, '--bin', 'aph-updater', '--manifest-path', 'src-tauri/Cargo.toml')
+    $helperBuilt = Join-Path $metadata.target_directory "$target/release/aph-updater.exe"
+    Copy-Item -LiteralPath $helperBuilt -Destination 'src-tauri/binaries/aph-updater.exe' -Force
     Invoke-Checked 'npm.cmd' @('run', 'tauri', '--', 'build', '--ci', '--target', $target, '--bundles', 'nsis', '--config', 'src-tauri/tauri.bundle.conf.json', '--', '--locked')
 
     $bundleDirectory = Join-Path $metadata.target_directory "$target/release/bundle/nsis"
