@@ -2,6 +2,7 @@
 
 mod agent_detect;
 mod agents;
+mod app_icon;
 mod autostart;
 mod config_gen;
 mod core_manager;
@@ -336,6 +337,19 @@ async fn get_running_agent_summaries(app: AppHandle) -> Result<Vec<RunningAgentS
 }
 
 #[tauri::command]
+async fn get_agent_icons(
+    app: AppHandle,
+    requests: Vec<app_icon::AgentIconRequest>,
+) -> Result<std::collections::HashMap<String, String>, String> {
+    let app_clone = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        app_clone.state::<app_icon::IconCache>().resolve_batch(requests)
+    })
+    .await
+    .map_err(|err| err.to_string())
+}
+
+#[tauri::command]
 async fn pick_agent_exe(app: AppHandle) -> Result<Option<String>, String> {
     tauri::async_runtime::spawn_blocking(move || {
         app.dialog()
@@ -607,6 +621,7 @@ pub fn run() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(CoreManager::default())
         .manage(AgentsManager::default())
+        .manage(app_icon::IconCache::default())
         .manage(Monitor::default())
         .manage(tray::Shutdown::default())
         .manage(updater::UpdateManager::default())
@@ -674,6 +689,7 @@ pub fn run() {
             delete_agent,
             get_running_agents,
             get_running_agent_summaries,
+            get_agent_icons,
             pick_agent_exe,
             launch_agent,
             relaunch_agent_takeover,

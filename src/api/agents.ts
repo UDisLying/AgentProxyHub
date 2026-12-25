@@ -35,6 +35,14 @@ export interface AgentStatus {
   totalConnections: number;
 }
 
+export interface AgentIconRequest {
+  key: string;
+  exePath: string;
+  isUwp: boolean;
+  uwpPackageName: string;
+  uwpAumid: string;
+}
+
 const UNMANAGED_CONFLICT_PREFIX = "[UNMANAGED_CONFLICT]";
 const TAKEOVER_TIMEOUT_PREFIX = "[TAKEOVER_TIMEOUT]";
 
@@ -68,6 +76,8 @@ export const getAgents = () => invoke<AgentConfig[]>("get_agents");
 export const saveAgent = (agent: AgentConfig) => invoke<void>("save_agent", { agent });
 export const deleteAgent = (id: string) => invoke<void>("delete_agent", { id });
 export const getRunningAgents = () => invoke<AgentStatus[]>("get_running_agents");
+export const getAgentIcons = (requests: AgentIconRequest[]) =>
+  invoke<Record<string, string>>("get_agent_icons", { requests });
 export const pickAgentExe = () => invoke<string | null>("pick_agent_exe");
 export const launchAgent = (id: string) => invoke<number>("launch_agent", { id });
 export const relaunchAgentTakeover = (id: string, force: boolean) =>

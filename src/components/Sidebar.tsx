@@ -106,8 +106,8 @@ export default function Sidebar({
           <span className="text-xs text-muted shrink-0">{stateLabel}</span>
         </div>
 
-        <div className="flex items-center justify-between gap-2 font-mono text-xs text-tertiary">
-          <span className="truncate">127.0.0.1:{status?.mixedPort ?? "—"}</span>
+        <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5 font-mono text-[11px] text-tertiary">
+          <span className="whitespace-nowrap">127.0.0.1:{status?.mixedPort ?? "—"}</span>
           {status?.running && status.pid !== null && (
             <span className="shrink-0">PID {status.pid}</span>
           )}

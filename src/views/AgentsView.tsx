@@ -2,7 +2,6 @@ import {
   AlertTriangle,
   CircleStop,
   FolderOpen,
-  Globe,
   Info,
   Package,
   Play,
@@ -17,6 +16,7 @@ import {
   deleteAgent,
   detectAgents,
   fixUwpLoopback,
+  getAgentIcons,
   getAgents,
   getRunningAgents,
   isBrowserExecutable,
@@ -33,6 +33,8 @@ import {
   type DetectedAgent,
   type InstalledUwpApp,
 } from "../api/agents";
+import AgentIcon, { iconCacheKey } from "../components/AgentIcon";
+import { isTauriRuntime } from "../appearance";
 import { dangerBtn, ghostBtn, primaryBtn, secondaryBtn, textInput } from "../components/ui";
 
 function samePath(left: string, right: string) {
@@ -75,6 +77,7 @@ export interface AgentsViewProps {
 export default function AgentsView({ coreRunning, onRunningCountChange }: AgentsViewProps) {
   const [agents, setAgents] = useState<AgentConfig[]>([]);
   const [running, setRunning] = useState<AgentStatus[]>([]);
+  const [iconUrls, setIconUrls] = useState<Record<string, string>>({});
   const [draft, setDraft] = useState<AgentConfig>();
   const [detected, setDetected] = useState<DetectedAgent[] | null>(null);
   const [selectedDetected, setSelectedDetected] = useState<Record<string, boolean>>({});
@@ -97,6 +100,7 @@ export default function AgentsView({ coreRunning, onRunningCountChange }: Agents
   const detectTitleId = useId();
   const conflictTitleId = useId();
   const refresh = useRef(0);
+  const requestedIconKeys = useRef<Set<string>>(new Set());
 
   const refreshRunning = useCallback(async () => {
     const request = ++refresh.current;
@@ -107,6 +111,42 @@ export default function AgentsView({ coreRunning, onRunningCountChange }: Agents
   useEffect(() => {
     onRunningCountChange?.(running.length);
   }, [onRunningCountChange, running.length]);
+
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    const pool = [...agents, ...(detected ?? [])];
+    if (pool.length === 0) return;
+    const pendingRequests = pool
+      .filter((item) => Boolean(item.exePath.trim()) || (item.isUwp && Boolean(item.uwpPackageName.trim())))
+      .map((item) => ({
+        key: iconCacheKey(item),
+        exePath: item.exePath,
+        isUwp: item.isUwp,
+        uwpPackageName: item.uwpPackageName,
+        uwpAumid: item.uwpAumid ?? "",
+      }))
+      .filter((req, index, list) => list.findIndex((other) => other.key === req.key) === index)
+      .filter((req) => !requestedIconKeys.current.has(req.key));
+
+    if (pendingRequests.length === 0) return;
+    for (const req of pendingRequests) {
+      requestedIconKeys.current.add(req.key);
+    }
+    let cancelled = false;
+    void getAgentIcons(pendingRequests)
+      .then((resolved) => {
+        if (cancelled || Object.keys(resolved).length === 0) return;
+        setIconUrls((prev) => ({ ...prev, ...resolved }));
+      })
+      .catch(() => {
+        for (const req of pendingRequests) {
+          requestedIconKeys.current.delete(req.key);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [agents, detected]);
 
   useEffect(() => {
     const dialog = editorDialogRef.current;
@@ -493,13 +533,13 @@ export default function AgentsView({ coreRunning, onRunningCountChange }: Agents
                 className="aph-card-interactive flex flex-col gap-3 p-4"
               >
                 <div className="flex items-start gap-3">
-                  <span className="grid size-10 shrink-0 place-items-center rounded-xl border border-[var(--accent-border)] bg-tint text-accent">
-                    {isBrowser ? (
-                      <Globe size={18} aria-hidden />
-                    ) : (
-                      <Terminal size={18} aria-hidden />
-                    )}
-                  </span>
+                  <AgentIcon
+                    id={agent.id}
+                    name={agent.name}
+                    exePath={agent.exePath}
+                    isUwp={agent.isUwp}
+                    iconDataUrl={iconUrls[iconCacheKey(agent)]}
+                  />
                   <div className="min-w-0 flex-1">
                     <div className="flex flex-wrap items-center gap-1.5">
                       <h2 className="wrap-anywhere text-sm font-semibold text-ink">
@@ -694,7 +734,7 @@ export default function AgentsView({ coreRunning, onRunningCountChange }: Agents
                       <label className="flex cursor-pointer items-start gap-3">
                         <input
                           type="checkbox"
-                          className="aph-checkbox mt-0.5"
+                          className="aph-checkbox mt-2"
                           checked={!!selectedDetected[item.id]}
                           onChange={(event) =>
                             setSelectedDetected({
@@ -702,6 +742,14 @@ export default function AgentsView({ coreRunning, onRunningCountChange }: Agents
                               [item.id]: event.target.checked,
                             })
                           }
+                        />
+                        <AgentIcon
+                          id={item.id}
+                          name={item.name}
+                          exePath={item.exePath}
+                          isUwp={item.isUwp}
+                          iconDataUrl={iconUrls[iconCacheKey(item)]}
+                          size="sm"
                         />
                         <div className="min-w-0 flex-1">
                           <div className="flex flex-wrap items-center gap-2">
