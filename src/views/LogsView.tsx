@@ -1,5 +1,17 @@
-import { Activity, ArrowDown, ArrowUp, List, Terminal } from "lucide-react";
-import { useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
+import {
+  Activity,
+  AlertCircle,
+  ArrowDown,
+  ArrowUp,
+  ChevronLeft,
+  ChevronRight,
+  List,
+  RotateCw,
+  Search,
+  Terminal,
+  X,
+} from "lucide-react";
+import { useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import {
   getMonitorSnapshot,
   MONITOR_WINDOW_MS,
@@ -7,16 +19,22 @@ import {
   subscribeMonitorStore,
   type TrafficSample,
 } from "../api/monitorStore";
+import { formatBytes, formatRate } from "../components/ui";
 
 const pageSize = 30;
-const upColor = "#4338ca";
-const downColor = "#0f766e";
+const gapThresholdMs = 3_000;
 
-function bytes(value: number) {
-  if (value < 1024) return Math.round(value) + " B";
-  if (value < 1024 ** 2) return (value / 1024).toFixed(1) + " KiB";
-  if (value < 1024 ** 3) return (value / 1024 ** 2).toFixed(1) + " MiB";
-  return (value / 1024 ** 3).toFixed(1) + " GiB";
+type LogLevelFilter = "all" | "info" | "warning" | "error";
+
+const LOG_LEVEL_OPTIONS: ReadonlyArray<{ value: LogLevelFilter; label: string }> = [
+  { value: "all", label: "全部" },
+  { value: "info", label: "info" },
+  { value: "warning", label: "warning" },
+  { value: "error", label: "error" },
+];
+
+function cssVar(styles: CSSStyleDeclaration, name: string, fallback: string) {
+  return styles.getPropertyValue(name).trim() || fallback;
 }
 
 function drawTrafficChart(element: HTMLCanvasElement, samples: TrafficSample[]) {
@@ -24,53 +42,133 @@ function drawTrafficChart(element: HTMLCanvasElement, samples: TrafficSample[]) 
   if (!context) return;
   const { width, height } = element.getBoundingClientRect();
   if (!width || !height) return;
-  const ratio = window.devicePixelRatio;
+
+  const ratio = window.devicePixelRatio || 1;
   element.width = Math.round(width * ratio);
   element.height = Math.round(height * ratio);
   context.scale(ratio, ratio);
-  const left = 76;
+
+  const styles = getComputedStyle(document.documentElement);
+  const upColor = cssVar(styles, "--accent", "#5ce6cc");
+  const downColor = cssVar(styles, "--accent-2", "#5ea2ff");
+  const gridColor = cssVar(styles, "--border-subtle", "rgba(220, 235, 255, 0.12)");
+  const baseGridColor = cssVar(styles, "--border-default", "rgba(220, 235, 255, 0.2)");
+  const labelColor = cssVar(styles, "--text-tertiary", "#93a1b7");
+  const monoFont = cssVar(styles, "--font-mono", "monospace");
+
+  const left = 84;
   const top = 14;
-  const bottom = height - 23;
+  const bottom = height - 24;
   const right = width - 16;
+  const plotHeight = bottom - top;
+  const plotWidth = right - left;
+  if (plotWidth <= 0 || plotHeight <= 0) return;
+
   const newest = samples.at(-1)?.time ?? performance.now();
   const oldest = newest - MONITOR_WINDOW_MS;
   const peak = samples.reduce((max, { up, down }) => Math.max(max, up, down), 1);
   const magnitude = 10 ** Math.floor(Math.log10(peak));
   const ceiling = Math.ceil(peak / magnitude) * magnitude;
-  context.font = '11px "Segoe UI", sans-serif';
-  context.strokeStyle = "#e3e9f2";
-  context.fillStyle = "#475569";
+
+  context.font = `11px ${monoFont}`;
   context.textAlign = "right";
   context.textBaseline = "middle";
+  context.lineWidth = 1;
+  context.setLineDash([]);
+
   for (let i = 0; i <= 4; i++) {
-    const y = top + (bottom - top) * i / 4;
+    const y = Math.round(top + (plotHeight * i) / 4) + 0.5;
     context.beginPath();
+    context.strokeStyle = i === 4 ? baseGridColor : gridColor;
     context.moveTo(left, y);
     context.lineTo(right, y);
     context.stroke();
+
     const level = ceiling * (1 - i / 4);
-    if (level >= 1 || i === 4) context.fillText(bytes(level) + "/s", left - 7, y);
+    if (level >= 1 || i === 4) {
+      context.fillStyle = labelColor;
+      context.fillText(formatRate(level), left - 8, y);
+    }
   }
+
+  context.fillStyle = labelColor;
   context.textAlign = "left";
-  context.fillText("60 秒前", left, height - 9);
+  context.fillText("60s 前", left, height - 9);
   context.textAlign = "right";
   context.fillText("现在", right, height - 9);
 
-  for (const [field, color] of [["up", upColor], ["down", downColor]] as const) {
-    context.beginPath();
-    context.lineWidth = 2;
-    context.strokeStyle = color;
-    context.setLineDash(field === "down" ? [6, 4] : []);
+  if (samples.length === 0) return;
+
+  const series = [
+    { field: "down" as const, color: downColor, dashed: true, fillAlpha: 0.14 },
+    { field: "up" as const, color: upColor, dashed: false, fillAlpha: 0.22 },
+  ];
+
+  context.save();
+  context.beginPath();
+  context.rect(left, top - 2, plotWidth, plotHeight + 4);
+  context.clip();
+
+  for (const { field, color, dashed, fillAlpha } of series) {
+    const segments: Array<Array<{ x: number; y: number }>> = [];
+    let current: Array<{ x: number; y: number }> = [];
     let previous = -Infinity;
+
     for (const sample of samples) {
-      const x = left + (right - left) * (sample.time - oldest) / MONITOR_WINDOW_MS;
-      const y = bottom - (bottom - top) * sample[field] / ceiling;
-      if (sample.time - previous > 3_000) context.moveTo(x, y);
-      else context.lineTo(x, y);
+      const x = left + (plotWidth * (sample.time - oldest)) / MONITOR_WINDOW_MS;
+      const y = bottom - (plotHeight * sample[field]) / ceiling;
+      if (sample.time - previous > gapThresholdMs && current.length > 0) {
+        segments.push(current);
+        current = [];
+      }
+      current.push({ x, y });
       previous = sample.time;
     }
-    context.stroke();
+    if (current.length > 0) segments.push(current);
+
+    for (const seg of segments) {
+      if (seg.length >= 2) {
+        context.save();
+        context.globalAlpha = fillAlpha;
+        const gradient = context.createLinearGradient(0, top, 0, bottom);
+        gradient.addColorStop(0, color);
+        gradient.addColorStop(1, "transparent");
+        context.beginPath();
+        context.moveTo(seg[0].x, bottom);
+        for (const point of seg) {
+          context.lineTo(point.x, point.y);
+        }
+        context.lineTo(seg[seg.length - 1].x, bottom);
+        context.closePath();
+        context.fillStyle = gradient;
+        context.fill();
+        context.restore();
+
+        context.save();
+        context.beginPath();
+        context.lineWidth = 2;
+        context.lineJoin = "round";
+        context.lineCap = "round";
+        context.strokeStyle = color;
+        context.setLineDash(dashed ? [6, 4] : []);
+        context.moveTo(seg[0].x, seg[0].y);
+        for (let i = 1; i < seg.length; i++) {
+          context.lineTo(seg[i].x, seg[i].y);
+        }
+        context.stroke();
+        context.restore();
+      } else {
+        context.save();
+        context.beginPath();
+        context.fillStyle = color;
+        context.arc(seg[0].x, seg[0].y, 2.5, 0, Math.PI * 2);
+        context.fill();
+        context.restore();
+      }
+    }
   }
+
+  context.restore();
 }
 
 function TrafficChart({ samples }: { samples: TrafficSample[] }) {
@@ -81,9 +179,22 @@ function TrafficChart({ samples }: { samples: TrafficSample[] }) {
   useLayoutEffect(() => {
     const element = canvas.current;
     if (!element) return;
-    const observer = new ResizeObserver(() => drawTrafficChart(element, samplesRef.current));
-    observer.observe(element);
-    return () => observer.disconnect();
+
+    const redraw = () => drawTrafficChart(element, samplesRef.current);
+
+    const resizeObserver = new ResizeObserver(redraw);
+    resizeObserver.observe(element);
+
+    const themeObserver = new MutationObserver(redraw);
+    themeObserver.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ["data-theme", "data-atmosphere"],
+    });
+
+    return () => {
+      resizeObserver.disconnect();
+      themeObserver.disconnect();
+    };
   }, []);
 
   useLayoutEffect(() => {
@@ -92,7 +203,14 @@ function TrafficChart({ samples }: { samples: TrafficSample[] }) {
     drawTrafficChart(element, samples);
   }, [samples]);
 
-  return <canvas ref={canvas} className="block h-48 w-full" role="img" aria-label="最近 60 秒的上传和下载速率折线图" />;
+  return (
+    <canvas
+      ref={canvas}
+      className="block h-52 w-full"
+      role="img"
+      aria-label="最近 60 秒的上传和下载速率折线图"
+    />
+  );
 }
 
 function address(host: string, port: string) {
@@ -101,115 +219,454 @@ function address(host: string, port: string) {
   return (host.includes(":") ? "[" + host + "]" : host) + ":" + port;
 }
 
+function logLevelClass(type: string) {
+  const normalized = type.toLowerCase();
+  if (normalized === "error") return "text-[var(--status-danger)]";
+  if (normalized === "warning") return "text-[var(--status-warning)]";
+  if (normalized === "info") return "text-[var(--accent)]";
+  return "text-[var(--status-info)]";
+}
+
 export default function LogsView({ coreRunning }: { coreRunning: boolean }) {
   const { streams, samples, connections, logs, error } = useSyncExternalStore(
     subscribeMonitorStore,
     getMonitorSnapshot,
   );
   const [page, setPage] = useState(0);
+  const [connQuery, setConnQuery] = useState("");
+  const [logLevel, setLogLevel] = useState<LogLevelFilter>("all");
+  const [logQuery, setLogQuery] = useState("");
 
   const latest = streams.traffic ? samples.at(-1) : undefined;
-  const pages = Math.max(1, Math.ceil(connections.length / pageSize));
+
+  const trimmedConnQuery = connQuery.trim().toLowerCase();
+  const filteredConnections = useMemo(() => {
+    const sorted = [...connections].sort(
+      (a, b) => b.start.localeCompare(a.start) || a.id.localeCompare(b.id),
+    );
+    if (!trimmedConnQuery) return sorted;
+    return sorted.filter(({ metadata, chains }) => {
+      const target = [
+        metadata.host,
+        metadata.destinationIP,
+        metadata.sourceIP,
+        metadata.process,
+        ...(chains ?? []),
+      ]
+        .filter(Boolean)
+        .join(" ")
+        .toLowerCase();
+      return target.includes(trimmedConnQuery);
+    });
+  }, [connections, trimmedConnQuery]);
+
+  const pages = Math.max(1, Math.ceil(filteredConnections.length / pageSize));
   const currentPage = Math.min(page, pages - 1);
-  const rows = [...connections].sort((a, b) => b.start.localeCompare(a.start) || a.id.localeCompare(b.id))
-    .slice(currentPage * pageSize, (currentPage + 1) * pageSize);
+  const rows = filteredConnections.slice(currentPage * pageSize, (currentPage + 1) * pageSize);
+
+  const trimmedLogQuery = logQuery.trim().toLowerCase();
+  const filteredLogs = useMemo(() => {
+    return logs
+      .slice()
+      .reverse()
+      .filter(({ type, payload }) => {
+        if (logLevel !== "all" && type.toLowerCase() !== logLevel) return false;
+        if (!trimmedLogQuery) return true;
+        return (
+          payload.toLowerCase().includes(trimmedLogQuery) ||
+          type.toLowerCase().includes(trimmedLogQuery)
+        );
+      });
+  }, [logs, logLevel, trimmedLogQuery]);
+
   const connected = streams.traffic && streams.connections && streams.logs;
   const reconnecting = Object.values(streams).includes(false);
-  const status = error ? "监控连接失败" : !coreRunning ? "内核已停止" : connected ? "实时连接" :
-    reconnecting ? "正在重连" : "正在连接";
+  const status = error
+    ? "监控连接失败"
+    : !coreRunning
+      ? "内核已停止"
+      : connected
+        ? "实时连接"
+        : reconnecting
+          ? "正在重连"
+          : "正在连接";
+
+  const statusBadgeClass = error
+    ? "aph-badge aph-badge-danger"
+    : !coreRunning
+      ? "aph-badge aph-badge-neutral"
+      : connected
+        ? "aph-badge aph-badge-success"
+        : "aph-badge aph-badge-warning";
+
+  const statusDotClass = error
+    ? "aph-dot bg-[var(--status-danger)]"
+    : !coreRunning
+      ? "aph-dot aph-dot-stopped"
+      : connected
+        ? "aph-dot aph-dot-running"
+        : "aph-dot aph-dot-starting";
+
+  function handleConnQueryChange(value: string) {
+    setConnQuery(value);
+    setPage(0);
+  }
 
   return (
-    <>
-      <div className="mb-6 flex flex-wrap items-center justify-between gap-4">
-        <h1 className="text-3xl font-semibold tracking-tight">实时监控</h1>
-        <span className="flex items-center gap-2 text-sm text-muted" role="status">
-          <span className={"size-2 rounded-full " + (connected ? "bg-emerald-500" : "bg-slate-400")} />
+    <div className="space-y-4">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <h1 className="text-2xl font-semibold tracking-tight text-ink">实时监控</h1>
+        <span className={statusBadgeClass} role="status">
+          <span className={statusDotClass} aria-hidden />
           {status}
         </span>
       </div>
+
       {error && (
-        <div className="mb-4 flex items-center justify-between gap-3 rounded-lg bg-red-50 px-3 py-2 text-sm text-red-800" role="alert">
-          {error}
-          <button type="button" className="cursor-pointer underline" onClick={retryMonitor}>重试</button>
+        <div
+          className="aph-banner-danger flex flex-wrap items-center justify-between gap-3 px-4 py-3 text-sm"
+          role="alert"
+        >
+          <span className="flex items-center gap-2">
+            <AlertCircle size={16} className="shrink-0" aria-hidden />
+            <span>{error}</span>
+          </span>
+          <button type="button" className="aph-btn-secondary" onClick={retryMonitor}>
+            <RotateCw size={14} aria-hidden />
+            重试
+          </button>
         </div>
       )}
-      <section className="rounded-2xl border border-line bg-panel p-5 shadow-sm" aria-labelledby="traffic-title">
-        <h2 id="traffic-title" className="flex items-center gap-2 font-semibold"><Activity size={18} className="text-accent" aria-hidden />实时速率</h2>
-        <dl className="my-3 grid grid-cols-2 gap-3 border-b border-line pb-3 sm:max-w-sm">
-          <div className="rounded-lg bg-tint px-3 py-2">
-            <dt className="flex items-center gap-1 text-sm text-accent"><ArrowUp size={15} aria-hidden /> 上传</dt>
-            <dd className="font-mono font-semibold" data-rate="up">{latest ? bytes(latest.up) + "/s" : "—"}</dd>
+
+      <section className="aph-card p-5" aria-labelledby="traffic-title">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <h2 id="traffic-title" className="flex items-center gap-2 text-base font-semibold text-ink">
+            <Activity size={17} className="text-accent" aria-hidden />
+            实时速率
+          </h2>
+          <div className="flex items-center gap-4 text-xs text-muted" aria-hidden>
+            <span className="flex items-center gap-1.5">
+              <span className="inline-block h-0.5 w-4 rounded-full bg-[var(--accent)]" />
+              上传
+            </span>
+            <span className="flex items-center gap-1.5">
+              <span className="inline-block h-0 w-4 border-t-2 border-dashed border-[var(--accent-2)]" />
+              下载
+            </span>
           </div>
-          <div className="rounded-lg bg-teal-50 px-3 py-2">
-            <dt className="flex items-center gap-1 text-sm text-teal-700"><ArrowDown size={15} aria-hidden /> 下载</dt>
-            <dd className="font-mono font-semibold" data-rate="down">{latest ? bytes(latest.down) + "/s" : "—"}</dd>
+        </div>
+
+        <dl className="mt-3.5 mb-4 grid grid-cols-2 gap-3">
+          <div className="aph-card-inset px-3.5 py-2.5">
+            <dt className="flex items-center gap-1.5 text-xs text-muted">
+              <span className="inline-block size-2 rounded-full bg-[var(--accent)]" aria-hidden />
+              <ArrowUp size={13} className="text-[var(--accent)]" aria-hidden />
+              上传
+            </dt>
+            <dd
+              className="mt-1 font-mono text-lg font-semibold tabular-nums text-ink"
+              data-rate="up"
+            >
+              {latest ? formatRate(latest.up) : "—"}
+            </dd>
+          </div>
+          <div className="aph-card-inset px-3.5 py-2.5">
+            <dt className="flex items-center gap-1.5 text-xs text-muted">
+              <span className="inline-block size-2 rounded-full bg-[var(--accent-2)]" aria-hidden />
+              <ArrowDown size={13} className="text-[var(--accent-2)]" aria-hidden />
+              下载
+            </dt>
+            <dd
+              className="mt-1 font-mono text-lg font-semibold tabular-nums text-ink"
+              data-rate="down"
+            >
+              {latest ? formatRate(latest.down) : "—"}
+            </dd>
           </div>
         </dl>
-        <TrafficChart samples={samples} />
+
+        <div className="aph-card-inset px-2 py-2">
+          <TrafficChart samples={samples} />
+        </div>
       </section>
 
-      <section className="mt-5 overflow-hidden rounded-2xl border border-line bg-panel shadow-sm" aria-labelledby="connections-title">
-        <div className="flex flex-wrap items-center justify-between gap-2 p-5">
-          <h2 id="connections-title" className="flex items-center gap-2 font-semibold"><List size={18} className="text-accent" aria-hidden />活动连接</h2>
-          {streams.connections && <span className="text-sm text-muted">{connections.length} 条</span>}
+      <section className="aph-card overflow-hidden" aria-labelledby="connections-title">
+        <div className="flex flex-wrap items-center justify-between gap-3 px-5 py-4">
+          <div className="flex items-center gap-2.5">
+            <h2
+              id="connections-title"
+              className="flex items-center gap-2 text-base font-semibold text-ink"
+            >
+              <List size={17} className="text-accent" aria-hidden />
+              活动连接
+            </h2>
+            {streams.connections && (
+              <span className={trimmedConnQuery ? "aph-badge aph-badge-accent" : "aph-badge aph-badge-neutral"}>
+                {trimmedConnQuery
+                  ? `${filteredConnections.length} / ${connections.length} 条`
+                  : `${connections.length} 条`}
+              </span>
+            )}
+          </div>
+
+          <div className="relative w-full sm:w-64">
+            <Search
+              size={14}
+              className="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 text-tertiary"
+              aria-hidden
+            />
+            <input
+              type="text"
+              className="aph-input pr-8! pl-8!"
+              placeholder="筛选域名 / IP / 进程 / 路由"
+              aria-label="筛选活动连接"
+              value={connQuery}
+              onChange={(e) => handleConnQueryChange(e.target.value)}
+            />
+            {connQuery && (
+              <button
+                type="button"
+                className="absolute top-1/2 right-1.5 inline-flex size-6 -translate-y-1/2 cursor-pointer items-center justify-center rounded-md text-tertiary transition-colors hover:bg-[var(--bg-hover)] hover:text-ink focus-visible:outline-2 focus-visible:outline-[var(--border-focus)]"
+                aria-label="清除连接筛选"
+                onClick={() => handleConnQueryChange("")}
+              >
+                <X size={13} aria-hidden />
+              </button>
+            )}
+          </div>
         </div>
+
         {!streams.connections || rows.length === 0 ? (
-          <p className="border-t border-line p-5 text-sm text-muted">
-            {streams.connections ? "暂无活动连接。" : coreRunning ? "等待连接数据…" : "启动 mihomo 后可以查看连接。"}
+          <p className="border-t border-line px-5 py-6 text-sm text-muted">
+            {!streams.connections
+              ? coreRunning
+                ? "等待连接数据…"
+                : "启动 mihomo 后可以查看连接。"
+              : connections.length === 0
+                ? "暂无活动连接。"
+                : "没有匹配筛选条件的活动连接。"}
           </p>
         ) : (
           <>
-            <div className="overflow-x-auto">
-              <table className="w-full min-w-[620px] border-t border-line text-sm">
-                <thead className="bg-slate-50 text-left text-muted">
-                  <tr>{["目标", "来源", "路由", "上传", "下载"].map((label) => <th key={label} scope="col" className="px-4 py-2 font-medium">{label}</th>)}</tr>
+            <div className="aph-scroll overflow-x-auto border-t border-line">
+              <table className="w-full min-w-[660px] text-sm">
+                <thead className="bg-[var(--surface-inset)] text-left text-xs text-tertiary">
+                  <tr>
+                    <th scope="col" className="px-4 py-2.5 font-medium">
+                      目标
+                    </th>
+                    <th scope="col" className="px-4 py-2.5 font-medium">
+                      来源
+                    </th>
+                    <th scope="col" className="px-4 py-2.5 font-medium">
+                      路由
+                    </th>
+                    <th scope="col" className="w-24 px-4 py-2.5 text-right font-medium">
+                      上传
+                    </th>
+                    <th scope="col" className="w-24 px-4 py-2.5 text-right font-medium">
+                      下载
+                    </th>
+                  </tr>
                 </thead>
                 <tbody>
-                  {rows.map(({ id, metadata, upload, download, start, chains }) => (
-                    <tr key={id} className="border-t border-line align-top" title={new Date(start).toLocaleString()}>
-                      <th scope="row" className="max-w-56 wrap-anywhere px-4 py-2.5 text-left font-medium">
-                        {address(metadata.host || metadata.destinationIP, metadata.destinationPort)}
-                        <span className="block text-xs uppercase text-muted">{metadata.network}</span>
-                      </th>
-                      <td className="max-w-48 wrap-anywhere px-4 py-2.5 text-muted">
-                        {address(metadata.sourceIP, metadata.sourcePort)}
-                        {metadata.process && <span className="block text-xs">{metadata.process}</span>}
-                      </td>
-                      <td className="max-w-48 wrap-anywhere px-4 py-2.5 text-muted">{chains?.slice().reverse().join(" → ") || "—"}</td>
-                      <td className="whitespace-nowrap px-4 py-2.5 font-mono">{bytes(upload)}</td>
-                      <td className="whitespace-nowrap px-4 py-2.5 font-mono">{bytes(download)}</td>
-                    </tr>
-                  ))}
+                  {rows.map(({ id, metadata, upload, download, start, chains }) => {
+                    const orderedChains = chains ? chains.slice().reverse() : [];
+                    return (
+                      <tr
+                        key={id}
+                        className="border-t border-line-subtle align-top transition-colors hover:bg-[var(--surface-row-hover)]"
+                        title={new Date(start).toLocaleString()}
+                      >
+                        <th
+                          scope="row"
+                          className="max-w-60 wrap-anywhere px-4 py-2.5 text-left font-medium text-ink"
+                        >
+                          {address(metadata.host || metadata.destinationIP, metadata.destinationPort)}
+                          <span className="mt-0.5 block font-mono text-xs font-normal uppercase text-tertiary">
+                            {metadata.network}
+                          </span>
+                        </th>
+                        <td className="max-w-48 wrap-anywhere px-4 py-2.5 text-muted">
+                          <span className="font-mono text-xs">
+                            {address(metadata.sourceIP, metadata.sourcePort)}
+                          </span>
+                          {metadata.process && (
+                            <span className="mt-0.5 block text-xs text-tertiary">
+                              {metadata.process}
+                            </span>
+                          )}
+                        </td>
+                        <td className="max-w-56 wrap-anywhere px-4 py-2.5">
+                          {orderedChains.length > 0 ? (
+                            <div className="flex flex-wrap items-center gap-1 text-xs text-muted">
+                              {orderedChains.map((hop, idx) => (
+                                <span key={hop + "-" + idx} className="inline-flex items-center gap-1">
+                                  {idx > 0 && (
+                                    <span className="text-tertiary" aria-hidden>
+                                      →
+                                    </span>
+                                  )}
+                                  <span
+                                    className={
+                                      idx === orderedChains.length - 1
+                                        ? "aph-badge aph-badge-neutral"
+                                        : "text-muted"
+                                    }
+                                  >
+                                    {hop}
+                                  </span>
+                                </span>
+                              ))}
+                            </div>
+                          ) : (
+                            <span className="text-tertiary">—</span>
+                          )}
+                        </td>
+                        <td className="w-24 whitespace-nowrap px-4 py-2.5 text-right font-mono text-xs tabular-nums text-ink">
+                          {formatBytes(upload)}
+                        </td>
+                        <td className="w-24 whitespace-nowrap px-4 py-2.5 text-right font-mono text-xs tabular-nums text-ink">
+                          {formatBytes(download)}
+                        </td>
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
             </div>
+
             {pages > 1 && (
-              <div className="flex items-center justify-end gap-4 border-t border-line px-5 py-3 text-sm text-muted">
-                <button className="cursor-pointer underline disabled:cursor-default disabled:opacity-50" disabled={currentPage === 0} onClick={() => setPage(currentPage - 1)}>上一页</button>
-                {currentPage + 1} / {pages}
-                <button className="cursor-pointer underline disabled:cursor-default disabled:opacity-50" disabled={currentPage === pages - 1} onClick={() => setPage(currentPage + 1)}>下一页</button>
+              <div className="flex items-center justify-between gap-3 border-t border-line px-5 py-3 text-xs text-muted">
+                <span className="font-mono tabular-nums">
+                  {currentPage * pageSize + 1}–
+                  {Math.min((currentPage + 1) * pageSize, filteredConnections.length)} /{" "}
+                  {filteredConnections.length}
+                </span>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    className="aph-btn-secondary"
+                    disabled={currentPage === 0}
+                    onClick={() => setPage(currentPage - 1)}
+                  >
+                    <ChevronLeft size={14} aria-hidden />
+                    上一页
+                  </button>
+                  <span className="min-w-12 text-center font-mono tabular-nums">
+                    {currentPage + 1} / {pages}
+                  </span>
+                  <button
+                    type="button"
+                    className="aph-btn-secondary"
+                    disabled={currentPage === pages - 1}
+                    onClick={() => setPage(currentPage + 1)}
+                  >
+                    下一页
+                    <ChevronRight size={14} aria-hidden />
+                  </button>
+                </div>
               </div>
             )}
           </>
         )}
       </section>
 
-      <section className="mt-5 overflow-hidden rounded-2xl border border-line bg-panel shadow-sm" aria-labelledby="logs-title">
-        <h2 id="logs-title" className="flex items-center gap-2 p-5 font-semibold"><Terminal size={18} className="text-accent" aria-hidden />内核日志</h2>
-        {logs.length === 0 ? (
-          <p className="border-t border-line p-5 text-sm text-muted">{coreRunning ? "等待新日志…" : "启动 mihomo 后可以查看日志。"}</p>
+      <section className="aph-card overflow-hidden" aria-labelledby="logs-title">
+        <div className="flex flex-wrap items-center justify-between gap-3 px-5 py-4">
+          <div className="flex items-center gap-2.5">
+            <h2
+              id="logs-title"
+              className="flex items-center gap-2 text-base font-semibold text-ink"
+            >
+              <Terminal size={17} className="text-accent" aria-hidden />
+              内核日志
+            </h2>
+            {logs.length > 0 && (
+              <span
+                className={
+                  logLevel !== "all" || trimmedLogQuery
+                    ? "aph-badge aph-badge-accent"
+                    : "aph-badge aph-badge-neutral"
+                }
+              >
+                {logLevel !== "all" || trimmedLogQuery
+                  ? `${filteredLogs.length} / ${logs.length}`
+                  : `${logs.length}`}
+              </span>
+            )}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2.5">
+            <div className="aph-segmented" role="group" aria-label="日志级别筛选">
+              {LOG_LEVEL_OPTIONS.map((option) => (
+                <button
+                  key={option.value}
+                  type="button"
+                  className="aph-segmented-btn"
+                  aria-pressed={logLevel === option.value}
+                  onClick={() => setLogLevel(option.value)}
+                >
+                  {option.label}
+                </button>
+              ))}
+            </div>
+
+            <div className="relative w-full sm:w-52">
+              <Search
+                size={14}
+                className="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 text-tertiary"
+                aria-hidden
+              />
+              <input
+                type="text"
+                className="aph-input pr-8! pl-8!"
+                placeholder="筛选日志内容"
+                aria-label="筛选内核日志"
+                value={logQuery}
+                onChange={(e) => setLogQuery(e.target.value)}
+              />
+              {logQuery && (
+                <button
+                  type="button"
+                  className="absolute top-1/2 right-1.5 inline-flex size-6 -translate-y-1/2 cursor-pointer items-center justify-center rounded-md text-tertiary transition-colors hover:bg-[var(--bg-hover)] hover:text-ink focus-visible:outline-2 focus-visible:outline-[var(--border-focus)]"
+                  aria-label="清除日志筛选"
+                  onClick={() => setLogQuery("")}
+                >
+                  <X size={13} aria-hidden />
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+
+        {filteredLogs.length === 0 ? (
+          <p className="border-t border-line px-5 py-6 text-sm text-muted">
+            {logs.length === 0
+              ? coreRunning
+                ? "等待新日志…"
+                : "启动 mihomo 后可以查看日志。"
+              : "没有匹配筛选条件的日志。"}
+          </p>
         ) : (
-          <ol className="max-h-72 overflow-y-auto border-t border-line bg-slate-50 px-5 py-2 font-mono text-xs">
-            {logs.slice().reverse().map(({ type, time, payload }, index) => (
-              <li key={time + "-" + index} className="flex gap-3 border-b border-line py-2 last:border-0">
-                <time className="shrink-0 text-muted">{new Date(time).toLocaleTimeString("zh-CN", { hour12: false })}</time>
-                <span className={"shrink-0 uppercase " + (type === "error" || type === "warning" ? "text-amber-800" : "text-accent")}>{type}</span>
-                <span className="wrap-anywhere">{payload}</span>
+          <ol className="aph-scroll max-h-72 overflow-y-auto border-t border-line bg-[var(--bg-code)] px-4 py-2 font-mono text-xs">
+            {filteredLogs.map(({ type, time, payload }, index) => (
+              <li
+                key={time + "-" + index}
+                className="flex gap-3 border-b border-line-subtle py-1.5 last:border-0"
+              >
+                <time className="shrink-0 tabular-nums text-tertiary">
+                  {new Date(time).toLocaleTimeString("zh-CN", { hour12: false })}
+                </time>
+                <span className={"w-14 shrink-0 uppercase font-medium " + logLevelClass(type)}>
+                  {type}
+                </span>
+                <span className="wrap-anywhere text-ink">{payload}</span>
               </li>
             ))}
           </ol>
         )}
       </section>
-    </>
+    </div>
   );
 }

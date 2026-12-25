@@ -1,12 +1,16 @@
 import {
+  AlertTriangle,
   CircleStop,
   FolderOpen,
+  Globe,
+  Info,
   Package,
   Play,
   Plus,
   Radio,
   ScanSearch,
   Terminal,
+  X,
 } from "lucide-react";
 import { useCallback, useEffect, useId, useRef, useState, type FormEvent } from "react";
 import {
@@ -29,15 +33,7 @@ import {
   type DetectedAgent,
   type InstalledUwpApp,
 } from "../api/agents";
-
-const button =
-  "inline-flex cursor-pointer items-center justify-center gap-2 rounded-lg border border-line bg-white px-3 py-2 text-sm font-medium text-muted hover:text-accent disabled:cursor-not-allowed disabled:opacity-50";
-const primary =
-  "inline-flex cursor-pointer items-center justify-center gap-2 rounded-lg bg-accent px-4 py-2 text-sm font-semibold text-white hover:bg-indigo-700 disabled:cursor-not-allowed disabled:opacity-50";
-const dangerButton =
-  "inline-flex cursor-pointer items-center justify-center gap-2 rounded-lg bg-amber-600 px-4 py-2 text-sm font-semibold text-white hover:bg-amber-700 disabled:cursor-not-allowed disabled:opacity-50";
-const input =
-  "min-w-0 rounded-lg border border-line bg-white px-3 py-2 text-sm text-slate-900 focus:border-accent focus:outline-1 focus:outline-accent";
+import { dangerBtn, ghostBtn, primaryBtn, secondaryBtn, textInput } from "../components/ui";
 
 function samePath(left: string, right: string) {
   return left.trim().toLowerCase() === right.trim().toLowerCase();
@@ -71,7 +67,12 @@ interface ConflictPrompt {
   timedOut: boolean;
 }
 
-export default function AgentsView({ coreRunning }: { coreRunning: boolean }) {
+export interface AgentsViewProps {
+  coreRunning: boolean;
+  onRunningCountChange?: (count: number) => void;
+}
+
+export default function AgentsView({ coreRunning, onRunningCountChange }: AgentsViewProps) {
   const [agents, setAgents] = useState<AgentConfig[]>([]);
   const [running, setRunning] = useState<AgentStatus[]>([]);
   const [draft, setDraft] = useState<AgentConfig>();
@@ -85,7 +86,15 @@ export default function AgentsView({ coreRunning }: { coreRunning: boolean }) {
 
   const [conflict, setConflict] = useState<ConflictPrompt | null>(null);
   const [takeoverBusy, setTakeoverBusy] = useState(false);
+
+  const editorDialogRef = useRef<HTMLDialogElement>(null);
+  const editorNameInputRef = useRef<HTMLInputElement>(null);
+  const detectDialogRef = useRef<HTMLDialogElement>(null);
   const conflictDialogRef = useRef<HTMLDialogElement>(null);
+  const conflictCancelBtnRef = useRef<HTMLButtonElement>(null);
+
+  const editorTitleId = useId();
+  const detectTitleId = useId();
   const conflictTitleId = useId();
   const refresh = useRef(0);
 
@@ -94,6 +103,36 @@ export default function AgentsView({ coreRunning }: { coreRunning: boolean }) {
     const current = await getRunningAgents();
     if (request === refresh.current) setRunning(current);
   }, []);
+
+  useEffect(() => {
+    onRunningCountChange?.(running.length);
+  }, [onRunningCountChange, running.length]);
+
+  useEffect(() => {
+    const dialog = editorDialogRef.current;
+    if (!dialog) return;
+    if (draft) {
+      if (!dialog.open) {
+        dialog.showModal();
+        editorNameInputRef.current?.focus();
+      }
+    } else if (dialog.open) {
+      dialog.close();
+    }
+  }, [draft]);
+
+  const hasDetected = Boolean(detected && detected.length > 0);
+  useEffect(() => {
+    const dialog = detectDialogRef.current;
+    if (!dialog) return;
+    if (hasDetected) {
+      if (!dialog.open) {
+        dialog.showModal();
+      }
+    } else if (dialog.open) {
+      dialog.close();
+    }
+  }, [hasDetected]);
 
   useEffect(() => {
     let active = true;
@@ -164,6 +203,7 @@ export default function AgentsView({ coreRunning }: { coreRunning: boolean }) {
         const dialog = conflictDialogRef.current;
         if (dialog && !dialog.open) {
           dialog.showModal();
+          conflictCancelBtnRef.current?.focus();
         }
       } else {
         setError(parsed.message);
@@ -206,6 +246,8 @@ export default function AgentsView({ coreRunning }: { coreRunning: boolean }) {
   }
 
   function add() {
+    setNotice("");
+    setError("");
     setDetected(null);
     setUwpApps(null);
     setUwpQuery("");
@@ -223,6 +265,8 @@ export default function AgentsView({ coreRunning }: { coreRunning: boolean }) {
   }
 
   function edit(agent: AgentConfig) {
+    setNotice("");
+    setError("");
     setDetected(null);
     setUwpApps(null);
     setUwpQuery("");
@@ -274,6 +318,7 @@ export default function AgentsView({ coreRunning }: { coreRunning: boolean }) {
         });
       }
       setAgents(await getAgents());
+      detectDialogRef.current?.close();
       setDetected(null);
       setNotice(`已导入/更新 ${chosen.length} 个 Agent 配置。`);
     });
@@ -312,8 +357,10 @@ export default function AgentsView({ coreRunning }: { coreRunning: boolean }) {
     void run("saving", async () => {
       await saveAgent({ ...draft, proxyChildren: true });
       setAgents(await getAgents());
+      editorDialogRef.current?.close();
       setDraft(undefined);
       setUwpApps(null);
+      setUwpQuery("");
       setNotice("Agent 配置已保存。");
     });
   }
@@ -329,523 +376,666 @@ export default function AgentsView({ coreRunning }: { coreRunning: boolean }) {
   });
 
   const draftIsBrowser = draft ? isBrowserExecutable(draft.exePath) : false;
+  const isEditingExisting = draft ? agents.some(({ id }) => id === draft.id) : false;
 
   return (
-    <>
-      <div className="mb-6 flex flex-wrap items-center justify-between gap-4">
-        <h1 className="text-3xl font-semibold tracking-tight">Agent</h1>
-        <div className="flex flex-wrap gap-2">
+    <div className="flex flex-col gap-4">
+      <header className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center gap-2.5">
+          <h1 className="text-xl font-semibold tracking-tight text-ink">托管应用</h1>
+          <span className="aph-badge aph-badge-neutral">{agents.length} 个已配置</span>
+          <span
+            className={
+              "aph-badge " + (running.length > 0 ? "aph-badge-success" : "aph-badge-neutral")
+            }
+          >
+            <span
+              className={"aph-dot " + (running.length > 0 ? "aph-dot-running" : "aph-dot-stopped")}
+              aria-hidden
+            />
+            {running.length} 个运行中
+          </span>
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
-            className={button}
+            className={secondaryBtn}
             disabled={!!busy || !!draft}
             onClick={scan}
           >
-            <ScanSearch size={17} aria-hidden />{" "}
+            <ScanSearch size={15} aria-hidden />
             {busy === "detecting" ? "正在识别…" : "自动识别 Agent"}
           </button>
           <button
             type="button"
-            className={primary}
+            className={primaryBtn}
             disabled={!!busy || !!draft}
             onClick={add}
           >
-            <Plus size={17} aria-hidden /> 新建 Agent
+            <Plus size={15} aria-hidden />
+            新建 Agent
           </button>
         </div>
-      </div>
+      </header>
+
       {notice && (
-        <p className="mb-4 text-sm text-emerald-700" role="status">
+        <p className="aph-banner-success px-3.5 py-2.5 text-sm" role="status">
           {notice}
         </p>
       )}
-      {error && (
-        <p className="mb-4 rounded-lg bg-red-50 px-3 py-2 text-sm text-red-800" role="alert">
+      {error && !draft && !hasDetected && (
+        <p className="aph-banner-danger px-3.5 py-2.5 text-sm" role="alert">
           {error}
         </p>
       )}
-      {detected && detected.length > 0 && (
-        <section
-          className="mb-5 rounded-2xl border border-line bg-panel p-6 shadow-sm"
-          aria-labelledby="detected-agents"
-        >
-          <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
-            <div>
-              <h2 id="detected-agents" className="text-lg font-semibold">
-                识别到的主流 Agent（{detected.length}）
-              </h2>
-              <p className="mt-1 text-sm text-muted">
-                勾选需要导入或更新的 Agent，UWP 应用会自动填充 AUMID 以使用原生打包注入模式。
+
+      {!coreRunning && (
+        <div className="aph-card-inset flex items-center gap-2.5 px-3.5 py-2.5 text-xs text-muted">
+          <Info size={14} className="shrink-0 text-accent" aria-hidden />
+          <p>当前内核未运行；点击任一应用的「代理启动」将自动拉起 mihomo 内核并启动该应用。</p>
+        </div>
+      )}
+
+      {agents.length === 0 ? (
+        busy === "loading" ? (
+          <div className="aph-card flex items-center justify-center p-10 text-sm text-muted">
+            正在读取 Agent…
+          </div>
+        ) : (
+          <div className="aph-card flex flex-col items-center justify-center gap-4 px-6 py-12 text-center">
+            <span className="grid size-12 place-items-center rounded-xl border border-[var(--accent-border)] bg-tint text-accent">
+              <Terminal size={22} aria-hidden />
+            </span>
+            <div className="max-w-md space-y-1">
+              <h2 className="text-base font-semibold text-ink">暂无托管应用</h2>
+              <p className="text-sm text-muted">
+                可自动扫描本机已安装的 AI Agent 与 UWP 应用，或手动添加需要经代理启动的可执行文件。
               </p>
             </div>
-            <div className="flex gap-2">
+            <div className="flex flex-wrap items-center justify-center gap-2">
               <button
                 type="button"
-                className={primary}
-                disabled={!!busy || selectedCount === 0}
-                onClick={importDetected}
+                className={secondaryBtn}
+                disabled={!!busy}
+                onClick={scan}
               >
-                导入选中 ({selectedCount})
+                <ScanSearch size={15} aria-hidden />
+                {busy === "detecting" ? "正在识别…" : "自动识别 Agent"}
               </button>
               <button
                 type="button"
-                className={button}
+                className={primaryBtn}
                 disabled={!!busy}
-                onClick={() => setDetected(null)}
+                onClick={add}
               >
-                关闭
+                <Plus size={15} aria-hidden />
+                新建 Agent
               </button>
             </div>
           </div>
-          <ul className="grid gap-2">
-            {detected.map((item) => {
-              const status = detectionStatus(item, agents);
-              const badge =
-                status === "configured"
-                  ? { text: "已配置", style: "bg-slate-100 text-slate-600" }
-                  : status === "update"
-                    ? { text: "可更新", style: "bg-amber-50 text-amber-800" }
-                    : { text: "可导入", style: "bg-emerald-50 text-emerald-700" };
-              return (
-                <li
-                  key={item.id}
-                  className="rounded-xl border border-line bg-slate-50/60 p-3.5"
-                >
-                  <label className="flex cursor-pointer items-start gap-3">
-                    <input
-                      type="checkbox"
-                      className="mt-1"
-                      checked={!!selectedDetected[item.id]}
-                      onChange={(event) =>
-                        setSelectedDetected({
-                          ...selectedDetected,
-                          [item.id]: event.target.checked,
-                        })
-                      }
-                    />
-                    <div className="min-w-0 flex-1">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span className="font-medium text-slate-900">{item.name}</span>
-                        <span className="rounded-md bg-tint px-2 py-0.5 text-xs font-medium text-accent">
-                          {item.source}
-                        </span>
-                        <span
-                          className={"rounded-md px-2 py-0.5 text-xs font-medium " + badge.style}
-                        >
-                          {badge.text}
-                        </span>
-                      </div>
-                      <p className="mt-1 wrap-anywhere font-mono text-xs text-muted">
-                        {item.exePath}
-                      </p>
-                      {item.isUwp && (item.uwpAumid || item.uwpPackageName) && (
-                        <p className="mt-0.5 wrap-anywhere font-mono text-xs text-slate-500">
-                          {item.uwpAumid
-                            ? `AUMID: ${item.uwpAumid}`
-                            : `PackageFamilyName: ${item.uwpPackageName}`}
-                        </p>
+        )
+      ) : (
+        <ul className="grid gap-3.5 lg:grid-cols-2">
+          {agents.map((agent) => {
+            const process = running.find(({ id }) => id === agent.id);
+            const canLaunch =
+              Boolean(agent.exePath) || (agent.isUwp && Boolean(agent.uwpPackageName));
+            const isBrowser = isBrowserExecutable(agent.exePath);
+            const usesIsolated = isBrowser && (agent.isolatedProfile ?? false);
+            const hitProxy =
+              process !== undefined &&
+              (process.totalConnections > 0 || process.activeConnections > 0);
+            const isLaunching = busy === "launch-" + agent.id;
+
+            return (
+              <li
+                key={agent.id}
+                className="aph-card-interactive flex flex-col gap-3 p-4"
+              >
+                <div className="flex items-start gap-3">
+                  <span className="grid size-10 shrink-0 place-items-center rounded-xl border border-[var(--accent-border)] bg-tint text-accent">
+                    {isBrowser ? (
+                      <Globe size={18} aria-hidden />
+                    ) : (
+                      <Terminal size={18} aria-hidden />
+                    )}
+                  </span>
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <h2 className="wrap-anywhere text-sm font-semibold text-ink">
+                        {agent.name}
+                      </h2>
+                      {agent.isUwp && (
+                        <span className="aph-badge aph-badge-accent">UWP</span>
+                      )}
+                      {usesIsolated && (
+                        <span className="aph-badge aph-badge-info">独立配置</span>
                       )}
                     </div>
-                  </label>
-                </li>
-              );
-            })}
-          </ul>
-        </section>
-      )}
-      {draft && (
-        <section
-          className="mb-5 rounded-2xl border border-line bg-panel p-6 shadow-sm"
-          aria-labelledby="agent-editor"
-        >
-          <h2 id="agent-editor" className="mb-4 text-lg font-semibold">
-            {agents.some(({ id }) => id === draft.id) ? "编辑 Agent" : "新建 Agent"}
-          </h2>
-          <form onSubmit={save} className="grid gap-4">
-            <label className="grid gap-1.5 text-sm text-muted">
-              名称
-              <input
-                className={input}
-                required
-                value={draft.name}
-                onChange={(event) => setDraft({ ...draft, name: event.target.value })}
-              />
-            </label>
-            <div className="flex flex-wrap items-end gap-2">
-              <label className="grid min-w-52 flex-1 gap-1.5 text-sm text-muted">
-                可执行文件（支持 .exe 或 UWP 启动别名）
-                <input
-                  className={input}
-                  value={draft.exePath}
-                  onChange={(event) => {
-                    const exePath = event.target.value;
-                    setDraft({
-                      ...draft,
-                      exePath,
-                      isolatedProfile: isBrowserExecutable(exePath)
-                        ? (draft.isolatedProfile ?? false)
-                        : null,
-                    });
-                  }}
-                />
-              </label>
-              <button
-                type="button"
-                className={button}
-                disabled={!!busy}
-                onClick={() =>
-                  void run("picker", async () => {
-                    const exePath = await pickAgentExe();
-                    if (exePath) {
-                      setDraft(
-                        (current) =>
-                          current && {
-                            ...current,
-                            exePath,
-                            isolatedProfile: isBrowserExecutable(exePath)
-                              ? (current.isolatedProfile ?? false)
-                              : null,
-                          },
-                      );
-                    }
-                  })
-                }
-              >
-                <FolderOpen size={16} aria-hidden /> 浏览 .exe
-              </button>
-              <button
-                type="button"
-                className={button}
-                disabled={!!busy}
-                onClick={openUwpPicker}
-              >
-                <Package size={16} aria-hidden />{" "}
-                {busy === "uwp-list" ? "读取中…" : "选择 UWP 应用"}
-              </button>
-            </div>
-            {filteredUwp && (
-              <div className="grid gap-2 rounded-xl border border-line bg-slate-50 p-3.5">
-                <div className="flex items-center gap-2">
-                  <input
-                    className={input + " flex-1"}
-                    placeholder="搜索已安装的 Microsoft Store / UWP 应用（如 Codex、Claude）…"
-                    value={uwpQuery}
-                    onChange={(event) => setUwpQuery(event.target.value)}
-                  />
-                  <button
-                    type="button"
-                    className={button}
-                    onClick={() => setUwpApps(null)}
+                    <p className="mt-1 line-clamp-2 wrap-anywhere font-mono text-xs text-tertiary">
+                      {agent.exePath || "尚未选择可执行文件"}
+                    </p>
+                    {agent.isUwp && (agent.uwpAumid || agent.uwpPackageName) && (
+                      <p className="mt-0.5 line-clamp-1 wrap-anywhere font-mono text-xs text-tertiary opacity-80">
+                        {agent.uwpAumid || agent.uwpPackageName}
+                      </p>
+                    )}
+                  </div>
+                  <span
+                    className="flex shrink-0 items-center gap-1.5 text-xs font-medium tabular-nums"
+                    role="status"
                   >
-                    收起
-                  </button>
+                    {isLaunching ? (
+                      <>
+                        <span className="aph-dot aph-dot-starting" aria-hidden />
+                        <span className="text-[var(--status-warning)]">
+                          {coreRunning ? "正在启动…" : "正在启动内核与应用…"}
+                        </span>
+                      </>
+                    ) : process ? (
+                      <>
+                        <span className="aph-dot aph-dot-running" aria-hidden />
+                        <span className="text-[var(--status-success)]">
+                          运行中 · PID {process.pid}
+                        </span>
+                      </>
+                    ) : (
+                      <>
+                        <span className="aph-dot aph-dot-stopped" aria-hidden />
+                        <span className="text-tertiary">已停止</span>
+                      </>
+                    )}
+                  </span>
                 </div>
-                {filteredUwp.length === 0 ? (
-                  <p className="py-2 text-sm text-muted">没有匹配的 UWP 应用。</p>
-                ) : (
-                  <ul className="grid max-h-56 gap-1.5 overflow-y-auto pr-1">
-                    {filteredUwp.map((app) => (
-                      <li key={app.packageFamilyName}>
-                        <button
-                          type="button"
-                          className="w-full cursor-pointer rounded-lg border border-transparent bg-white px-3 py-2 text-left hover:border-accent"
-                          onClick={() => selectUwpApp(app)}
-                        >
-                          <div className="flex flex-wrap items-center justify-between gap-2">
-                            <span className="text-sm font-medium text-slate-900">
-                              {app.displayName}
-                            </span>
-                            <span className="font-mono text-xs text-muted">
-                              {app.aumid || app.packageFamilyName}
-                            </span>
-                          </div>
-                          <p className="mt-0.5 truncate font-mono text-xs text-slate-500">
-                            {app.launchPath}
-                          </p>
-                        </button>
-                      </li>
-                    ))}
-                  </ul>
-                )}
-              </div>
-            )}
-            <fieldset className="grid gap-2">
-              <legend className="mb-1 text-sm text-muted">启动参数</legend>
-              {draft.args.map((value, index) => (
-                <div key={index} className="flex gap-2">
-                  <input
-                    className={input + " flex-1"}
-                    aria-label={"参数 " + (index + 1)}
-                    value={value}
-                    onChange={(event) =>
-                      setDraft({
-                        ...draft,
-                        args: draft.args.map((arg, position) =>
-                          position === index ? event.target.value : arg,
-                        ),
-                      })
-                    }
-                  />
-                  <button
-                    type="button"
-                    className={button}
-                    aria-label={"删除参数 " + (index + 1)}
-                    onClick={() =>
-                      setDraft({
-                        ...draft,
-                        args: draft.args.filter((_, position) => position !== index),
-                      })
-                    }
-                  >
-                    移除
-                  </button>
-                </div>
-              ))}
-              <button
-                type="button"
-                className={button + " justify-self-start"}
-                onClick={() => setDraft({ ...draft, args: [...draft.args, ""] })}
-              >
-                添加参数
-              </button>
-            </fieldset>
 
-            <div className="grid gap-2.5 text-sm text-muted">
-              <p className="text-xs text-slate-500">
-                子进程代理已由共享 ProxyLane 宿主自动开启（覆盖 Electron 网络服务与终端 CLI 子命令）。
-              </p>
-              <div className="flex flex-wrap gap-5">
-                {draftIsBrowser && (
-                  <label className="flex cursor-pointer items-center gap-2 text-slate-800">
-                    <input
-                      type="checkbox"
-                      checked={draft.isolatedProfile ?? false}
-                      onChange={(event) =>
-                        setDraft({ ...draft, isolatedProfile: event.target.checked })
+                {process && (
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span
+                      className={
+                        "aph-badge " + (hitProxy ? "aph-badge-success" : "aph-badge-neutral")
                       }
-                    />
-                    使用独立代理配置目录（开启后不共享原有账号与书签，可与直连浏览器同时多开）
-                  </label>
+                    >
+                      {hitProxy ? (
+                        <span className="aph-dot aph-dot-running" aria-hidden />
+                      ) : (
+                        <Radio size={12} aria-hidden />
+                      )}
+                      {hitProxy
+                        ? `活跃 ${process.activeConnections} / 累计 ${process.totalConnections} 连接`
+                        : "受控启动 · 待产生代理请求"}
+                    </span>
+                  </div>
                 )}
-                <label className="flex cursor-pointer items-center gap-2 text-slate-800">
-                  <input
-                    type="checkbox"
-                    checked={draft.isUwp}
-                    onChange={(event) =>
-                      setDraft({ ...draft, isUwp: event.target.checked })
+
+                <div className="mt-auto flex flex-wrap gap-2 border-t border-[var(--border-subtle)] pt-2">
+                  {process ? (
+                    <button
+                      type="button"
+                      className={secondaryBtn}
+                      disabled={!!busy}
+                      onClick={() =>
+                        void run("stop", async () => {
+                          await killAgent(process.pid);
+                          await refreshRunning();
+                        })
+                      }
+                    >
+                      <CircleStop size={15} aria-hidden />
+                      停止 Agent
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      className={primaryBtn}
+                      disabled={!!busy || !canLaunch}
+                      onClick={() => void handleLaunch(agent)}
+                    >
+                      <Play size={15} aria-hidden />
+                      代理启动
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className={secondaryBtn}
+                    disabled={!!busy || !!draft}
+                    onClick={() => edit(agent)}
+                  >
+                    编辑
+                  </button>
+                  <button
+                    type="button"
+                    className={secondaryBtn}
+                    disabled={!!busy || !!process || !!draft}
+                    onClick={() =>
+                      void run("deleting", async () => {
+                        await deleteAgent(agent.id);
+                        setAgents(await getAgents());
+                      })
                     }
-                  />
-                  UWP / 商店打包应用（需要回环豁免与原生打包注入）
-                </label>
+                  >
+                    删除
+                  </button>
+                  {agent.isUwp && (
+                    <button
+                      type="button"
+                      className={secondaryBtn}
+                      disabled={!!busy || !agent.uwpPackageName}
+                      onClick={() =>
+                        void run("loopback", async () => {
+                          setNotice(await fixUwpLoopback(agent.uwpPackageName));
+                        })
+                      }
+                    >
+                      UWP 回环豁免
+                    </button>
+                  )}
+                </div>
+              </li>
+            );
+          })}
+        </ul>
+      )}
+
+      {/* ==================== Auto-Detect Glass Dialog ==================== */}
+      <dialog
+        ref={detectDialogRef}
+        aria-labelledby={detectTitleId}
+        className="aph-dialog aph-dialog-wide"
+        onCancel={(e) => {
+          if (busy === "importing") e.preventDefault();
+        }}
+        onClose={(e) => {
+          e.currentTarget.returnValue = "";
+          setDetected(null);
+        }}
+      >
+        {detected && detected.length > 0 && (
+          <div className="flex min-h-0 flex-1 flex-col">
+            <div className="flex items-start justify-between gap-3 border-b border-[var(--border-subtle)] px-5 py-4">
+              <div className="min-w-0">
+                <h1 id={detectTitleId} className="text-lg font-semibold text-ink">
+                  识别到的主流 Agent（{detected.length}）
+                </h1>
+                <p className="mt-1 text-xs text-muted">
+                  勾选需要导入或更新的 Agent，UWP 应用会自动填充 AUMID 以使用原生打包注入模式。
+                </p>
               </div>
+              <button
+                type="button"
+                className={ghostBtn}
+                aria-label="关闭"
+                disabled={busy === "importing"}
+                onClick={() => detectDialogRef.current?.close()}
+              >
+                <X size={17} aria-hidden />
+              </button>
             </div>
 
-            {draft.isUwp && (
-              <div className="grid gap-3 sm:grid-cols-2">
-                <label className="grid gap-1.5 text-sm text-muted">
-                  包系列名称（PackageFamilyName）
-                  <input
-                    className={input + " font-mono text-xs"}
-                    spellCheck={false}
-                    value={draft.uwpPackageName}
-                    onChange={(event) =>
-                      setDraft({ ...draft, uwpPackageName: event.target.value })
-                    }
-                  />
-                </label>
-                <label className="grid gap-1.5 text-sm text-muted">
-                  应用模型 ID（AUMID，留空将自动解析）
-                  <input
-                    className={input + " font-mono text-xs"}
-                    spellCheck={false}
-                    placeholder="例如 OpenAI.Codex_2p2nqsd0c76g0!App"
-                    value={draft.uwpAumid ?? ""}
-                    onChange={(event) =>
-                      setDraft({ ...draft, uwpAumid: event.target.value })
-                    }
-                  />
-                </label>
-              </div>
-            )}
+            <div className="aph-scroll min-h-0 flex-1 overflow-y-auto p-5">
+              {error && (
+                <p className="aph-banner-danger mb-3 px-3.5 py-2.5 text-sm" role="alert">
+                  {error}
+                </p>
+              )}
+              <ul className="grid gap-2.5">
+                {detected.map((item) => {
+                  const status = detectionStatus(item, agents);
+                  const badge =
+                    status === "configured"
+                      ? { text: "已配置", className: "aph-badge aph-badge-neutral" }
+                      : status === "update"
+                        ? { text: "可更新", className: "aph-badge aph-badge-warning" }
+                        : { text: "可导入", className: "aph-badge aph-badge-success" };
+                  return (
+                    <li
+                      key={item.id}
+                      className="aph-card-inset p-3.5 transition-colors hover:border-[var(--border-default)]"
+                    >
+                      <label className="flex cursor-pointer items-start gap-3">
+                        <input
+                          type="checkbox"
+                          className="aph-checkbox mt-0.5"
+                          checked={!!selectedDetected[item.id]}
+                          onChange={(event) =>
+                            setSelectedDetected({
+                              ...selectedDetected,
+                              [item.id]: event.target.checked,
+                            })
+                          }
+                        />
+                        <div className="min-w-0 flex-1">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="text-sm font-medium text-ink">{item.name}</span>
+                            <span className="aph-badge aph-badge-accent">{item.source}</span>
+                            <span className={badge.className}>{badge.text}</span>
+                          </div>
+                          <p className="mt-1 wrap-anywhere font-mono text-xs text-tertiary">
+                            {item.exePath}
+                          </p>
+                          {item.isUwp && (item.uwpAumid || item.uwpPackageName) && (
+                            <p className="mt-0.5 wrap-anywhere font-mono text-xs text-tertiary opacity-80">
+                              {item.uwpAumid
+                                ? `AUMID: ${item.uwpAumid}`
+                                : `PackageFamilyName: ${item.uwpPackageName}`}
+                            </p>
+                          )}
+                        </div>
+                      </label>
+                    </li>
+                  );
+                })}
+              </ul>
+            </div>
 
-            <div className="flex gap-2">
+            <div className="flex flex-wrap items-center justify-end gap-2 border-t border-[var(--border-subtle)] px-5 py-3.5">
               <button
-                type="submit"
-                className={primary}
-                disabled={!!busy || !draft.name.trim()}
+                type="button"
+                className={secondaryBtn}
+                disabled={!!busy}
+                onClick={() => detectDialogRef.current?.close()}
               >
-                保存 Agent
+                关闭
               </button>
               <button
                 type="button"
-                className={button}
+                className={primaryBtn}
+                disabled={!!busy || selectedCount === 0}
+                onClick={importDetected}
+              >
+                {busy === "importing" ? "导入中…" : `导入选中 (${selectedCount})`}
+              </button>
+            </div>
+          </div>
+        )}
+      </dialog>
+
+      {/* ==================== Agent Editor Glass Dialog ==================== */}
+      <dialog
+        ref={editorDialogRef}
+        aria-labelledby={editorTitleId}
+        className="aph-dialog aph-dialog-wide"
+        onCancel={(e) => {
+          if (busy === "saving") e.preventDefault();
+        }}
+        onClose={(e) => {
+          e.currentTarget.returnValue = "";
+          setDraft(undefined);
+          setUwpApps(null);
+          setUwpQuery("");
+        }}
+      >
+        {draft && (
+          <form onSubmit={save} className="flex min-h-0 flex-1 flex-col">
+            <div className="flex items-center justify-between gap-3 border-b border-[var(--border-subtle)] px-5 py-4">
+              <h1 id={editorTitleId} className="text-lg font-semibold text-ink">
+                {isEditingExisting ? "编辑 Agent" : "新建 Agent"}
+              </h1>
+              <button
+                type="button"
+                className={ghostBtn}
+                aria-label="关闭"
+                disabled={busy === "saving"}
+                onClick={() => editorDialogRef.current?.close()}
+              >
+                <X size={17} aria-hidden />
+              </button>
+            </div>
+
+            <div className="aph-scroll min-h-0 flex-1 overflow-y-auto p-5">
+              <div className="grid gap-4">
+                {error && (
+                  <p className="aph-banner-danger px-3.5 py-2.5 text-sm" role="alert">
+                    {error}
+                  </p>
+                )}
+
+                <label className="grid gap-1.5 text-sm text-muted">
+                  名称
+                  <input
+                    ref={editorNameInputRef}
+                    autoFocus
+                    className={textInput}
+                    required
+                    value={draft.name}
+                    onChange={(event) => setDraft({ ...draft, name: event.target.value })}
+                  />
+                </label>
+
+                <div className="flex flex-wrap items-end gap-2">
+                  <label className="grid min-w-52 flex-1 gap-1.5 text-sm text-muted">
+                    可执行文件（支持 .exe 或 UWP 启动别名）
+                    <input
+                      className={textInput}
+                      value={draft.exePath}
+                      onChange={(event) => {
+                        const exePath = event.target.value;
+                        setDraft({
+                          ...draft,
+                          exePath,
+                          isolatedProfile: isBrowserExecutable(exePath)
+                            ? (draft.isolatedProfile ?? false)
+                            : null,
+                        });
+                      }}
+                    />
+                  </label>
+                  <button
+                    type="button"
+                    className={secondaryBtn}
+                    disabled={!!busy}
+                    onClick={() =>
+                      void run("picker", async () => {
+                        const exePath = await pickAgentExe();
+                        if (exePath) {
+                          setDraft(
+                            (current) =>
+                              current && {
+                                ...current,
+                                exePath,
+                                isolatedProfile: isBrowserExecutable(exePath)
+                                  ? (current.isolatedProfile ?? false)
+                                  : null,
+                              },
+                          );
+                        }
+                      })
+                    }
+                  >
+                    <FolderOpen size={15} aria-hidden />
+                    浏览 .exe
+                  </button>
+                  <button
+                    type="button"
+                    className={secondaryBtn}
+                    disabled={!!busy}
+                    onClick={openUwpPicker}
+                  >
+                    <Package size={15} aria-hidden />
+                    {busy === "uwp-list" ? "读取中…" : "选择 UWP 应用"}
+                  </button>
+                </div>
+
+                {filteredUwp && (
+                  <div className="aph-card-inset grid gap-2 p-3.5">
+                    <div className="flex items-center gap-2">
+                      <input
+                        className={textInput + " flex-1"}
+                        placeholder="搜索已安装的 Microsoft Store / UWP 应用（如 Codex、Claude）…"
+                        value={uwpQuery}
+                        onChange={(event) => setUwpQuery(event.target.value)}
+                      />
+                      <button
+                        type="button"
+                        className={secondaryBtn}
+                        onClick={() => setUwpApps(null)}
+                      >
+                        收起
+                      </button>
+                    </div>
+                    {filteredUwp.length === 0 ? (
+                      <p className="py-2 text-sm text-muted">没有匹配的 UWP 应用。</p>
+                    ) : (
+                      <ul className="aph-scroll grid max-h-56 gap-1.5 overflow-y-auto pr-1">
+                        {filteredUwp.map((app) => (
+                          <li key={app.packageFamilyName}>
+                            <button
+                              type="button"
+                              className="aph-card-interactive w-full cursor-pointer px-3 py-2 text-left"
+                              onClick={() => selectUwpApp(app)}
+                            >
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <span className="text-sm font-medium text-ink">
+                                  {app.displayName}
+                                </span>
+                                <span className="font-mono text-xs text-muted">
+                                  {app.aumid || app.packageFamilyName}
+                                </span>
+                              </div>
+                              <p className="mt-0.5 truncate font-mono text-xs text-tertiary">
+                                {app.launchPath}
+                              </p>
+                            </button>
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                  </div>
+                )}
+
+                <fieldset className="grid gap-2">
+                  <legend className="mb-1 text-sm text-muted">启动参数</legend>
+                  {draft.args.map((value, index) => (
+                    <div key={index} className="flex gap-2">
+                      <input
+                        className={textInput + " flex-1"}
+                        aria-label={"参数 " + (index + 1)}
+                        value={value}
+                        onChange={(event) =>
+                          setDraft({
+                            ...draft,
+                            args: draft.args.map((arg, position) =>
+                              position === index ? event.target.value : arg,
+                            ),
+                          })
+                        }
+                      />
+                      <button
+                        type="button"
+                        className={secondaryBtn}
+                        aria-label={"删除参数 " + (index + 1)}
+                        onClick={() =>
+                          setDraft({
+                            ...draft,
+                            args: draft.args.filter((_, position) => position !== index),
+                          })
+                        }
+                      >
+                        移除
+                      </button>
+                    </div>
+                  ))}
+                  <button
+                    type="button"
+                    className={secondaryBtn + " justify-self-start"}
+                    onClick={() => setDraft({ ...draft, args: [...draft.args, ""] })}
+                  >
+                    添加参数
+                  </button>
+                </fieldset>
+
+                <div className="grid gap-2.5 text-sm text-muted">
+                  <p className="text-xs text-tertiary">
+                    子进程代理已由共享 ProxyLane 宿主自动开启（覆盖 Electron 网络服务与终端 CLI 子命令）。
+                  </p>
+                  <div className="flex flex-col gap-2">
+                    {draftIsBrowser && (
+                      <label className="flex cursor-pointer items-center gap-2 text-ink">
+                        <input
+                          type="checkbox"
+                          className="aph-checkbox"
+                          checked={draft.isolatedProfile ?? false}
+                          onChange={(event) =>
+                            setDraft({ ...draft, isolatedProfile: event.target.checked })
+                          }
+                        />
+                        <span>
+                          使用独立代理配置目录（开启后不共享原有账号与书签，可与直连浏览器同时多开）
+                        </span>
+                      </label>
+                    )}
+                    <label className="flex cursor-pointer items-center gap-2 text-ink">
+                      <input
+                        type="checkbox"
+                        className="aph-checkbox"
+                        checked={draft.isUwp}
+                        onChange={(event) =>
+                          setDraft({ ...draft, isUwp: event.target.checked })
+                        }
+                      />
+                      <span>UWP / 商店打包应用（需要回环豁免与原生打包注入）</span>
+                    </label>
+                  </div>
+                </div>
+
+                {draft.isUwp && (
+                  <div className="grid gap-3 sm:grid-cols-2">
+                    <label className="grid gap-1.5 text-sm text-muted">
+                      包系列名称（PackageFamilyName）
+                      <input
+                        className={textInput + " font-mono text-xs"}
+                        spellCheck={false}
+                        value={draft.uwpPackageName}
+                        onChange={(event) =>
+                          setDraft({ ...draft, uwpPackageName: event.target.value })
+                        }
+                      />
+                    </label>
+                    <label className="grid gap-1.5 text-sm text-muted">
+                      应用模型 ID（AUMID，留空将自动解析）
+                      <input
+                        className={textInput + " font-mono text-xs"}
+                        spellCheck={false}
+                        placeholder="例如 OpenAI.Codex_2p2nqsd0c76g0!App"
+                        value={draft.uwpAumid ?? ""}
+                        onChange={(event) =>
+                          setDraft({ ...draft, uwpAumid: event.target.value })
+                        }
+                      />
+                    </label>
+                  </div>
+                )}
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-end gap-2 border-t border-[var(--border-subtle)] px-5 py-3.5">
+              <button
+                type="button"
+                className={secondaryBtn}
                 disabled={!!busy}
-                onClick={() => {
-                  setDraft(undefined);
-                  setUwpApps(null);
-                }}
+                onClick={() => editorDialogRef.current?.close()}
               >
                 取消
               </button>
+              <button
+                type="submit"
+                className={primaryBtn}
+                disabled={!!busy || !draft.name.trim()}
+              >
+                {busy === "saving" ? "保存中…" : "保存 Agent"}
+              </button>
             </div>
           </form>
-        </section>
-      )}
-      {!coreRunning && (
-        <p className="mb-4 text-sm text-muted">
-          当前内核未运行；点击任一应用的「代理启动」将自动拉起 mihomo 内核并启动该应用。
-        </p>
-      )}
-      {agents.length === 0 && !draft && (
-        <p className="text-sm text-muted">
-          {busy === "loading" ? "正在读取 Agent…" : "暂无 Agent。"}
-        </p>
-      )}
-      <ul className="grid gap-3">
-        {agents.map((agent) => {
-          const process = running.find(({ id }) => id === agent.id);
-          const canLaunch =
-            Boolean(agent.exePath) || (agent.isUwp && Boolean(agent.uwpPackageName));
-          const isBrowser = isBrowserExecutable(agent.exePath);
-          const usesIsolated = isBrowser && (agent.isolatedProfile ?? false);
-          const hitProxy =
-            process !== undefined &&
-            (process.totalConnections > 0 || process.activeConnections > 0);
+        )}
+      </dialog>
 
-          return (
-            <li
-              key={agent.id}
-              className="rounded-2xl border border-line bg-panel p-5 shadow-sm"
-            >
-              <div className="flex items-start gap-3">
-                <span className="grid size-10 shrink-0 place-items-center rounded-lg bg-tint text-accent">
-                  <Terminal size={19} aria-hidden />
-                </span>
-                <div className="min-w-0 flex-1">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <h2 className="wrap-anywhere font-semibold">{agent.name}</h2>
-                    {agent.isUwp && (
-                      <span className="rounded-md bg-tint px-2 py-0.5 text-xs font-medium text-accent">
-                        UWP
-                      </span>
-                    )}
-                    {usesIsolated && (
-                      <span className="rounded-md bg-slate-100 px-2 py-0.5 text-xs font-medium text-slate-700">
-                        独立浏览器配置
-                      </span>
-                    )}
-                  </div>
-                  <p className="mt-1 wrap-anywhere text-sm text-muted">
-                    {agent.exePath || "尚未选择可执行文件"}
-                  </p>
-                  {agent.isUwp && (agent.uwpAumid || agent.uwpPackageName) && (
-                    <p className="mt-0.5 wrap-anywhere font-mono text-xs text-slate-500">
-                      {agent.uwpAumid || agent.uwpPackageName}
-                    </p>
-                  )}
-                  {process && (
-                    <div className="mt-2 flex flex-wrap items-center gap-2 text-xs">
-                      <span
-                        className={
-                          "inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 font-medium " +
-                          (hitProxy
-                            ? "bg-emerald-50 text-emerald-700"
-                            : "bg-slate-100 text-slate-600")
-                        }
-                      >
-                        <Radio size={12} aria-hidden />
-                        {hitProxy
-                          ? `代理已命中 · 活跃 ${process.activeConnections} / 累计 ${process.totalConnections} 连接`
-                          : "已受控启动 · 待产生代理请求"}
-                      </span>
-                    </div>
-                  )}
-                </div>
-                <span
-                  className={
-                    "shrink-0 text-sm " + (process ? "text-emerald-700" : "text-muted")
-                  }
-                  role="status"
-                >
-                  {busy === "launch-" + agent.id
-                    ? coreRunning
-                      ? "正在启动…"
-                      : "正在启动内核与应用…"
-                    : process
-                      ? "运行中 · PID " + process.pid
-                      : "已停止"}
-                </span>
-              </div>
-              <div className="mt-4 flex flex-wrap gap-2">
-                {process ? (
-                  <button
-                    type="button"
-                    className={button}
-                    disabled={!!busy}
-                    onClick={() =>
-                      void run("stop", async () => {
-                        await killAgent(process.pid);
-                        await refreshRunning();
-                      })
-                    }
-                  >
-                    <CircleStop size={16} aria-hidden /> 停止 Agent
-                  </button>
-                ) : (
-                  <button
-                    type="button"
-                    className={primary}
-                    disabled={!!busy || !canLaunch}
-                    onClick={() => void handleLaunch(agent)}
-                  >
-                    <Play size={16} aria-hidden /> 代理启动
-                  </button>
-                )}
-                <button
-                  type="button"
-                  className={button}
-                  disabled={!!busy || !!draft}
-                  onClick={() => edit(agent)}
-                >
-                  编辑
-                </button>
-                <button
-                  type="button"
-                  className={button}
-                  disabled={!!busy || !!process || !!draft}
-                  onClick={() =>
-                    void run("deleting", async () => {
-                      await deleteAgent(agent.id);
-                      setAgents(await getAgents());
-                    })
-                  }
-                >
-                  删除
-                </button>
-                {agent.isUwp && (
-                  <button
-                    type="button"
-                    className={button}
-                    disabled={!!busy || !agent.uwpPackageName}
-                    onClick={() =>
-                      void run("loopback", async () => {
-                        setNotice(await fixUwpLoopback(agent.uwpPackageName));
-                      })
-                    }
-                  >
-                    添加 UWP 回环豁免
-                  </button>
-                )}
-              </div>
-            </li>
-          );
-        })}
-      </ul>
-
+      {/* ==================== Conflict Takeover Glass Dialog ==================== */}
       <dialog
         ref={conflictDialogRef}
         aria-labelledby={conflictTitleId}
-        className="m-auto w-full max-w-lg rounded-2xl border border-line bg-panel p-6 text-slate-900 shadow-xl"
+        className="aph-dialog"
+        onCancel={(e) => {
+          if (takeoverBusy) e.preventDefault();
+        }}
         onClose={(e) => {
           e.currentTarget.returnValue = "";
           if (!takeoverBusy) {
@@ -853,46 +1043,56 @@ export default function AgentsView({ coreRunning }: { coreRunning: boolean }) {
           }
         }}
       >
-        <h1 id={conflictTitleId} className="text-lg font-semibold">
-          {conflict?.timedOut ? "旧实例尚未完成退出" : "检测到已有未托管实例在运行"}
-        </h1>
-        <p className="mt-2 text-sm leading-relaxed text-muted">{conflict?.message}</p>
-        <p className="mt-2 text-xs text-slate-500">
-          提示：请先确认该应用内没有未保存的文件或会话，再由 AgentProxyHub 关闭现有实例并通过代理通道重启。
-        </p>
-        <div className="mt-5 flex flex-wrap justify-end gap-2">
-          <form method="dialog">
-            <button
-              type="submit"
-              value="cancel"
-              autoFocus
-              disabled={takeoverBusy}
-              className={button}
-            >
-              取消
-            </button>
-          </form>
-          {conflict?.timedOut ? (
-            <button
-              type="button"
-              disabled={takeoverBusy}
-              className={dangerButton}
-              onClick={() => void handleTakeover(true)}
-            >
-              {takeoverBusy ? "正在强制关闭并重启…" : "强制关闭并代理重启"}
-            </button>
-          ) : (
-            <button
-              type="button"
-              disabled={takeoverBusy}
-              className={primary}
-              onClick={() => void handleTakeover(false)}
-            >
-              {takeoverBusy ? "正在优雅关闭并重启…" : "优雅关闭旧实例并代理重启"}
-            </button>
-          )}
+        <div className="flex flex-col gap-3 p-6">
+          <div className="flex items-start gap-3">
+            <span className="grid size-9 shrink-0 place-items-center rounded-lg border border-[var(--status-warning-border)] bg-[var(--status-warning-bg)] text-[var(--status-warning)]">
+              <AlertTriangle size={18} aria-hidden />
+            </span>
+            <div className="min-w-0">
+              <h1 id={conflictTitleId} className="text-lg font-semibold text-ink">
+                {conflict?.timedOut ? "旧实例尚未完成退出" : "检测到已有未托管实例在运行"}
+              </h1>
+              <p className="mt-1.5 text-sm leading-relaxed text-muted">{conflict?.message}</p>
+            </div>
+          </div>
+          <p className="aph-card-inset px-3 py-2 text-xs text-tertiary">
+            提示：请先确认该应用内没有未保存的文件或会话，再由 AgentProxyHub 关闭现有实例并通过代理通道重启。
+          </p>
+          <div className="mt-2 flex flex-wrap justify-end gap-2">
+            <form method="dialog">
+              <button
+                ref={conflictCancelBtnRef}
+                type="submit"
+                value="cancel"
+                autoFocus
+                disabled={takeoverBusy}
+                className={secondaryBtn}
+              >
+                取消
+              </button>
+            </form>
+            {conflict?.timedOut ? (
+              <button
+                type="button"
+                disabled={takeoverBusy}
+                className={dangerBtn}
+                onClick={() => void handleTakeover(true)}
+              >
+                {takeoverBusy ? "正在强制关闭并重启…" : "强制关闭并代理重启"}
+              </button>
+            ) : (
+              <button
+                type="button"
+                disabled={takeoverBusy}
+                className={primaryBtn}
+                onClick={() => void handleTakeover(false)}
+              >
+                {takeoverBusy ? "正在优雅关闭并重启…" : "优雅关闭旧实例并代理重启"}
+              </button>
+            )}
+          </div>
         </div>
       </dialog>
-    </>
+    </div>
   );
 }
