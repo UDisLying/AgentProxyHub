@@ -5,6 +5,7 @@ import {
   Download,
   ExternalLink,
   Info,
+  Loader2,
   Monitor,
   Moon,
   Palette,
@@ -13,6 +14,7 @@ import {
   Settings2,
   ShieldCheck,
   Sun,
+  XCircle,
 } from "lucide-react";
 import { useId, type FormEvent, type KeyboardEvent } from "react";
 import type { RoutingMode } from "../api/tauri";
@@ -20,9 +22,11 @@ import type { UpdateState } from "../api/updater";
 import {
   ATMOSPHERE_PRESETS,
   DEFAULT_APPEARANCE,
+  UI_THEME_PRESETS,
   type AppearanceConfig,
   type DensityMode,
   type ThemeMode,
+  type UiThemePreset,
 } from "../appearance";
 import {
   formatBytes,
@@ -87,6 +91,13 @@ const DENSITY_OPTIONS: readonly { id: DensityMode; label: string; hint: string }
   { id: "comfortable", label: "舒展", hint: "宽松字号" },
 ];
 
+const PRESET_PREVIEW_CLASS: Record<UiThemePreset, string> = {
+  "matte-rail": "aph-preset-rail",
+  "matte-topbar": "aph-preset-topbar",
+  "matte-dock": "aph-preset-dock",
+  "glass-island": "aph-preset-glass",
+};
+
 const DEFAULT_RELEASES_URL = "https://github.com/UDisLying/AgentProxyHub/releases";
 
 export default function SettingsView({
@@ -145,6 +156,7 @@ export default function SettingsView({
     updateState?.totalBytes && updateState.totalBytes > 0
       ? Math.min(100, Math.round((updateState.downloadedBytes / updateState.totalBytes) * 100))
       : null;
+  const isGlassPreset = appearance.uiPreset === "glass-island";
 
   function handleTabKeyDown(event: KeyboardEvent<HTMLButtonElement>, index: number) {
     let nextIndex = -1;
@@ -174,15 +186,11 @@ export default function SettingsView({
             设置与外观
           </h1>
           <p className="mt-1 text-xs text-muted">
-            自定义光感主题、面板通透度、代理分流策略与应用更新。
+            切换界面布局预设、明暗色阶、密度、代理分流策略与应用更新。
           </p>
         </div>
 
-        <div
-          role="tablist"
-          aria-label="设置分类"
-          className="aph-segmented"
-        >
+        <div role="tablist" aria-label="设置分类" className="aph-segmented">
           {SECTION_TABS.map((tab, index) => {
             const active = section === tab.id;
             return (
@@ -222,91 +230,28 @@ export default function SettingsView({
           aria-labelledby={`${baseId}-tab-appearance`}
           className="grid gap-4"
         >
-          {/* Theme Mode */}
-          <section className="aph-card p-5" aria-labelledby={`${baseId}-theme-title`}>
-            <div className="mb-3.5 flex flex-wrap items-center justify-between gap-2">
-              <div>
-                <h2 id={`${baseId}-theme-title`} className="text-sm font-semibold text-ink">
-                  明暗模式
-                </h2>
-                <p className="mt-0.5 text-xs text-tertiary">
-                  切换界面基础明暗色阶，立即作用于所有浮岛与弹窗。
-                </p>
-              </div>
-              {appearance.theme === "system" && (
-                <span className="aph-badge aph-badge-accent">
-                  当前解析为：{resolvedTheme === "dark" ? "深色" : "浅色"}
-                </span>
-              )}
-            </div>
-
-            <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
-              {THEME_OPTIONS.map((opt) => {
-                const selected = appearance.theme === opt.id;
-                return (
-                  <button
-                    key={opt.id}
-                    type="button"
-                    aria-pressed={selected}
-                    onClick={() => onAppearanceChange({ ...appearance, theme: opt.id })}
-                    className={
-                      "flex cursor-pointer items-center justify-between gap-3 rounded-[var(--radius-md)] border px-3.5 py-3 text-left transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--border-focus)] " +
-                      (selected
-                        ? "border-[var(--accent-border)] bg-[var(--bg-selected)] text-ink"
-                        : "border-line bg-[var(--surface-control)] text-muted hover:border-line-strong hover:bg-[var(--bg-hover)] hover:text-ink")
-                    }
-                  >
-                    <span className="flex items-center gap-2.5">
-                      <span
-                        className={
-                          "grid size-8 place-items-center rounded-[var(--radius-sm)] border " +
-                          (selected
-                            ? "border-[var(--accent-border)] bg-tint text-accent"
-                            : "border-line-subtle bg-[var(--surface-inset)] text-muted")
-                        }
-                      >
-                        {opt.id === "dark" ? (
-                          <Moon size={15} aria-hidden />
-                        ) : opt.id === "light" ? (
-                          <Sun size={15} aria-hidden />
-                        ) : (
-                          <Monitor size={15} aria-hidden />
-                        )}
-                      </span>
-                      <span className="grid">
-                        <span className="text-sm font-medium text-ink">{opt.label}</span>
-                        <span className="text-xs text-tertiary">{opt.hint}</span>
-                      </span>
-                    </span>
-                    {selected && (
-                      <Check size={15} className="shrink-0 text-accent" aria-hidden />
-                    )}
-                  </button>
-                );
-              })}
-            </div>
-          </section>
-
-          {/* Atmosphere Presets */}
-          <section className="aph-card p-5" aria-labelledby={`${baseId}-atmosphere-title`}>
+          {/* 1. UI Theme & Layout Presets (2x2 wireframe selector cards) */}
+          <section className="aph-card p-5" aria-labelledby={`${baseId}-preset-title`}>
             <div className="mb-3.5">
-              <h2 id={`${baseId}-atmosphere-title`} className="text-sm font-semibold text-ink">
-                光感氛围预设
+              <h2 id={`${baseId}-preset-title`} className="text-sm font-semibold text-ink">
+                界面主题与布局
               </h2>
               <p className="mt-0.5 text-xs text-tertiary">
-                与 AgentDeck 共享 4 套环境光晕配色方案，实时预览当前明暗下的氛围层次。
+                在 3 套 Studio Matte 哑光工作台与经典 Glass 浮岛之间即时切换，导航结构与概览排版同步变化。
               </p>
             </div>
 
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-              {ATMOSPHERE_PRESETS.map((preset) => {
-                const selected = appearance.atmosphere === preset.id;
+              {UI_THEME_PRESETS.map((preset) => {
+                const selected = appearance.uiPreset === preset.id;
+                const previewClass = PRESET_PREVIEW_CLASS[preset.id];
                 return (
                   <button
                     key={preset.id}
                     type="button"
+                    data-ui-preset={preset.id}
                     aria-pressed={selected}
-                    onClick={() => onAppearanceChange({ ...appearance, atmosphere: preset.id })}
+                    onClick={() => onAppearanceChange({ ...appearance, uiPreset: preset.id })}
                     className={
                       "grid cursor-pointer gap-2.5 rounded-[var(--radius-lg)] border p-3 text-left transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--border-focus)] " +
                       (selected
@@ -314,7 +259,9 @@ export default function SettingsView({
                         : "border-line bg-[var(--surface-control)] hover:border-line-strong hover:bg-[var(--bg-hover)]")
                     }
                   >
-                    <div className={`aph-swatch ${preset.swatchClass}`} aria-hidden />
+                    <div className={`aph-preset-preview ${previewClass}`} aria-hidden>
+                      {preset.id === "matte-rail" && <span />}
+                    </div>
                     <div className="flex items-start justify-between gap-2">
                       <div className="min-w-0">
                         <div className="text-sm font-semibold text-ink">{preset.label}</div>
@@ -323,7 +270,7 @@ export default function SettingsView({
                       {selected && (
                         <span className="aph-badge aph-badge-accent shrink-0">
                           <Check size={12} aria-hidden />
-                          当前
+                          <span>当前</span>
                         </span>
                       )}
                     </div>
@@ -333,60 +280,55 @@ export default function SettingsView({
             </div>
           </section>
 
-          {/* Glass Opacity & Density */}
+          {/* 2. Theme Mode & Density */}
           <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-            <section className="aph-card p-5" aria-labelledby={`${baseId}-opacity-title`}>
-              <div className="flex items-center justify-between gap-2">
-                <label
-                  id={`${baseId}-opacity-title`}
-                  htmlFor={opacityInputId}
-                  className="text-sm font-semibold text-ink"
-                >
-                  玻璃面板通透度
-                </label>
-                <div className="flex items-center gap-2">
-                  <span className="aph-badge aph-badge-neutral font-mono">
-                    {appearance.glassOpacity}%
-                  </span>
-                  <button
-                    type="button"
-                    className={ghostBtn}
-                    disabled={appearance.glassOpacity === DEFAULT_APPEARANCE.glassOpacity}
-                    onClick={() =>
-                      onAppearanceChange({
-                        ...appearance,
-                        glassOpacity: DEFAULT_APPEARANCE.glassOpacity,
-                      })
-                    }
-                    title={`重置通透度为默认值（${DEFAULT_APPEARANCE.glassOpacity}%）`}
-                  >
-                    <RotateCcw size={13} aria-hidden />
-                    重置默认
-                  </button>
+            <section className="aph-card p-5" aria-labelledby={`${baseId}-theme-title`}>
+              <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h2 id={`${baseId}-theme-title`} className="text-sm font-semibold text-ink">
+                    明暗模式
+                  </h2>
+                  <p className="mt-0.5 text-xs text-tertiary">
+                    切换界面基础明暗色阶，立即作用于所有面板与弹窗。
+                  </p>
                 </div>
+                {appearance.theme === "system" && (
+                  <span className="aph-badge aph-badge-accent">
+                    当前解析为：{resolvedTheme === "dark" ? "深色" : "浅色"}
+                  </span>
+                )}
               </div>
 
-              <div className="mt-4">
-                <input
-                  id={opacityInputId}
-                  type="range"
-                  min={55}
-                  max={96}
-                  step={1}
-                  value={appearance.glassOpacity}
-                  className="aph-range"
-                  onChange={(e) =>
-                    onAppearanceChange({
-                      ...appearance,
-                      glassOpacity: Number.parseInt(e.target.value, 10),
-                    })
-                  }
-                />
-                <div className="mt-2 flex items-center justify-between text-xs text-tertiary">
-                  <span className="font-mono">55%</span>
-                  <span>较低更通透 · 较高更护眼</span>
-                  <span className="font-mono">96%</span>
-                </div>
+              <div className="grid grid-cols-3 gap-2">
+                {THEME_OPTIONS.map((opt) => {
+                  const selected = appearance.theme === opt.id;
+                  return (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      aria-pressed={selected}
+                      onClick={() => onAppearanceChange({ ...appearance, theme: opt.id })}
+                      className={
+                        "flex cursor-pointer flex-col items-center justify-center gap-1 rounded-[var(--radius-md)] border px-2.5 py-2.5 text-center transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--border-focus)] " +
+                        (selected
+                          ? "border-[var(--accent-border)] bg-[var(--bg-selected)] text-ink"
+                          : "border-line bg-[var(--surface-control)] text-muted hover:border-line-strong hover:bg-[var(--bg-hover)] hover:text-ink")
+                      }
+                    >
+                      <span className={selected ? "text-accent" : "text-muted"}>
+                        {opt.id === "dark" ? (
+                          <Moon size={15} aria-hidden />
+                        ) : opt.id === "light" ? (
+                          <Sun size={15} aria-hidden />
+                        ) : (
+                          <Monitor size={15} aria-hidden />
+                        )}
+                      </span>
+                      <span className="text-sm font-medium text-ink">{opt.label}</span>
+                      <span className="text-[11px] text-tertiary">{opt.hint}</span>
+                    </button>
+                  );
+                })}
               </div>
             </section>
 
@@ -396,7 +338,7 @@ export default function SettingsView({
                   界面密度
                 </h2>
                 <p className="mt-0.5 text-xs text-tertiary">
-                  字号、控件高度与浮岛间距会即时自适应调整。
+                  字号、控件高度与间距会即时自适应调整。
                 </p>
               </div>
 
@@ -425,10 +367,124 @@ export default function SettingsView({
             </section>
           </div>
 
+          {/* 3. Conditional Style B (glass-island) controls vs Matte info note */}
+          {isGlassPreset ? (
+            <>
+              <section className="aph-card p-5" aria-labelledby={`${baseId}-atmosphere-title`}>
+                <div className="mb-3.5">
+                  <h2 id={`${baseId}-atmosphere-title`} className="text-sm font-semibold text-ink">
+                    光感氛围预设
+                  </h2>
+                  <p className="mt-0.5 text-xs text-tertiary">
+                    与 AgentDeck 共享 4 套环境光晕配色方案，实时预览当前明暗下的氛围层次。
+                  </p>
+                </div>
+
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  {ATMOSPHERE_PRESETS.map((preset) => {
+                    const selected = appearance.atmosphere === preset.id;
+                    return (
+                      <button
+                        key={preset.id}
+                        type="button"
+                        aria-pressed={selected}
+                        onClick={() =>
+                          onAppearanceChange({ ...appearance, atmosphere: preset.id })
+                        }
+                        className={
+                          "grid cursor-pointer gap-2.5 rounded-[var(--radius-lg)] border p-3 text-left transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--border-focus)] " +
+                          (selected
+                            ? "border-[var(--accent-border)] bg-[var(--bg-selected)]"
+                            : "border-line bg-[var(--surface-control)] hover:border-line-strong hover:bg-[var(--bg-hover)]")
+                        }
+                      >
+                        <div className={`aph-swatch ${preset.swatchClass}`} aria-hidden />
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="min-w-0">
+                            <div className="text-sm font-semibold text-ink">{preset.label}</div>
+                            <p className="mt-0.5 text-xs text-muted">{preset.description}</p>
+                          </div>
+                          {selected && (
+                            <span className="aph-badge aph-badge-accent shrink-0">
+                              <Check size={12} aria-hidden />
+                              <span>当前</span>
+                            </span>
+                          )}
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              </section>
+
+              <section className="aph-card p-5" aria-labelledby={`${baseId}-opacity-title`}>
+                <div className="flex items-center justify-between gap-2">
+                  <label
+                    id={`${baseId}-opacity-title`}
+                    htmlFor={opacityInputId}
+                    className="text-sm font-semibold text-ink"
+                  >
+                    玻璃面板通透度
+                  </label>
+                  <div className="flex items-center gap-2">
+                    <span className="aph-badge aph-badge-neutral aph-tabular font-mono">
+                      {appearance.glassOpacity}%
+                    </span>
+                    <button
+                      type="button"
+                      className={ghostBtn}
+                      disabled={appearance.glassOpacity === DEFAULT_APPEARANCE.glassOpacity}
+                      onClick={() =>
+                        onAppearanceChange({
+                          ...appearance,
+                          glassOpacity: DEFAULT_APPEARANCE.glassOpacity,
+                        })
+                      }
+                      title={`重置通透度为默认值（${DEFAULT_APPEARANCE.glassOpacity}%）`}
+                    >
+                      <RotateCcw size={13} aria-hidden />
+                      <span>重置默认</span>
+                    </button>
+                  </div>
+                </div>
+
+                <div className="mt-4">
+                  <input
+                    id={opacityInputId}
+                    type="range"
+                    min={55}
+                    max={96}
+                    step={1}
+                    value={appearance.glassOpacity}
+                    className="aph-range"
+                    onChange={(e) =>
+                      onAppearanceChange({
+                        ...appearance,
+                        glassOpacity: Number.parseInt(e.target.value, 10),
+                      })
+                    }
+                  />
+                  <div className="aph-tabular mt-2 flex items-center justify-between text-xs text-tertiary">
+                    <span className="font-mono">55%</span>
+                    <span>较低更通透 · 较高更护眼</span>
+                    <span className="font-mono">96%</span>
+                  </div>
+                </div>
+              </section>
+            </>
+          ) : (
+            <div className="aph-card-inset flex items-start gap-2.5 px-4 py-3 text-xs leading-relaxed text-muted">
+              <Info size={15} className="mt-0.5 shrink-0 text-accent" aria-hidden />
+              <p>
+                当前使用 Studio Matte 哑光工作台风格，采用纯平面 1px 描边分区且不启用背景毛玻璃模糊；如需调整光感氛围预设与面板通透度，可切换至「经典玻璃浮岛」。
+              </p>
+            </div>
+          )}
+
           <div className="aph-card-inset flex items-start gap-2.5 px-4 py-3 text-xs leading-relaxed text-muted">
             <Info size={15} className="mt-0.5 shrink-0 text-accent" aria-hidden />
             <p>
-              外观变更即时生效并自动保存在本地。4 套光感氛围预设与 AgentDeck 保持一致，且自动遵循系统的「降低透明度」与「减弱动态效果」辅助功能偏好。
+              外观变更即时生效并自动保存在本地，且遵循系统的「降低透明度」与「减弱动态效果」辅助功能偏好。
             </p>
           </div>
         </div>
@@ -446,7 +502,10 @@ export default function SettingsView({
                 <Settings2 size={18} aria-hidden />
               </span>
               <div>
-                <h2 id={`${baseId}-proxy-title`} className="text-[var(--text-md)] font-semibold text-ink">
+                <h2
+                  id={`${baseId}-proxy-title`}
+                  className="text-[var(--text-md)] font-semibold text-ink"
+                >
                   端口、分流与常驻设置
                 </h2>
                 <p className="mt-0.5 text-xs text-tertiary">
@@ -470,7 +529,7 @@ export default function SettingsView({
                 className="aph-banner-danger mb-4 flex items-start gap-2 px-3.5 py-2.5 text-sm"
                 role="alert"
               >
-                <AlertTriangle size={16} className="mt-0.5 shrink-0" aria-hidden />
+                <XCircle size={16} className="mt-0.5 shrink-0" aria-hidden />
                 <span>{error}</span>
               </p>
             )}
@@ -487,7 +546,7 @@ export default function SettingsView({
                     min={1024}
                     max={65535}
                     required
-                    className={`${textInput} font-mono`}
+                    className={`${textInput} aph-tabular font-mono`}
                     value={mixedPortInput}
                     onChange={(e) => onMixedPortChange(e.target.value)}
                   />
@@ -550,14 +609,14 @@ export default function SettingsView({
                     checked={autoCheckUpdates}
                     onChange={(e) => onAutoCheckUpdatesChange(e.target.checked)}
                   />
-                  <span>启动时静默检查应用更新（每 24 小时一次）</span>
+                  <span>启动时静默检查应用更新（每 24{"\u00A0"}小时一次）</span>
                 </label>
               </div>
 
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <p className="flex items-center gap-2 text-xs text-tertiary">
                   <ShieldCheck size={15} className="shrink-0 text-accent" aria-hidden />
-                  仅监听回环地址 · TUN 已关闭 · Windows 系统代理保持原样
+                  仅监听回环地址 · TUN{"\u00A0"}已关闭 · Windows 系统代理保持原样
                 </p>
                 <button type="submit" className={primaryBtn} disabled={!!pending}>
                   {pending === "savingSettings" ? "正在保存…" : "保存设置"}
@@ -581,13 +640,16 @@ export default function SettingsView({
                   <Download size={18} aria-hidden />
                 </span>
                 <div>
-                  <h2 id={`${baseId}-update-title`} className="text-[var(--text-md)] font-semibold text-ink">
+                  <h2
+                    id={`${baseId}-update-title`}
+                    className="text-[var(--text-md)] font-semibold text-ink"
+                  >
                     应用更新
                   </h2>
                   <div className="mt-1 flex flex-wrap items-center gap-2 text-xs text-muted">
                     <span>
                       当前版本{" "}
-                      <span className="font-mono text-ink">
+                      <span className="aph-tabular font-mono text-ink">
                         v{updateState?.currentVersion ?? "—"}
                       </span>
                     </span>
@@ -613,7 +675,7 @@ export default function SettingsView({
                   }
                 >
                   <ExternalLink size={15} aria-hidden />
-                  Releases
+                  <span>Releases</span>
                 </button>
                 <button
                   type="button"
@@ -623,19 +685,19 @@ export default function SettingsView({
                 >
                   <RefreshCw
                     size={15}
-                    className={updatePhase === "checking" ? "animate-spin" : undefined}
+                    className={
+                      updatePhase === "checking"
+                        ? "animate-spin motion-reduce:animate-none"
+                        : undefined
+                    }
                     aria-hidden
                   />
-                  {updatePhase === "checking" ? "正在检查…" : "检查更新"}
+                  <span>{updatePhase === "checking" ? "正在检查…" : "检查更新"}</span>
                 </button>
                 {updatePhase === "available" && activeUpdate && updateState?.updaterSupported && (
-                  <button
-                    type="button"
-                    className={primaryBtn}
-                    onClick={onDownloadUpdate}
-                  >
+                  <button type="button" className={primaryBtn} onClick={onDownloadUpdate}>
                     <Download size={15} aria-hidden />
-                    下载 v{activeUpdate.version}
+                    <span>下载 v{activeUpdate.version}</span>
                   </button>
                 )}
                 {updatePhase === "available" && activeUpdate && !updateState?.updaterSupported && (
@@ -645,7 +707,7 @@ export default function SettingsView({
                     onClick={() => onOpenRelease(activeUpdate.releaseUrl)}
                   >
                     <ExternalLink size={15} aria-hidden />
-                    前往 Release 下载
+                    <span>前往 Release 下载</span>
                   </button>
                 )}
                 {updatePhase === "available" && activeUpdate && (
@@ -667,13 +729,9 @@ export default function SettingsView({
                     >
                       {updateState?.installOnExit ? "已设为退出时安装" : "退出时自动安装"}
                     </button>
-                    <button
-                      type="button"
-                      className={primaryBtn}
-                      onClick={onInstallUpdate}
-                    >
+                    <button type="button" className={primaryBtn} onClick={onInstallUpdate}>
                       <RefreshCw size={15} aria-hidden />
-                      立即重启并更新 v{activeUpdate.version}
+                      <span>立即重启并更新 v{activeUpdate.version}</span>
                     </button>
                   </>
                 )}
@@ -692,10 +750,13 @@ export default function SettingsView({
 
             {updatePhase === "available" && activeUpdate && (
               <div className="aph-banner-accent mt-4 px-4 py-3.5 text-sm" role="status">
-                <p className="font-medium text-ink">
-                  检测到新版本 <span className="font-mono">v{activeUpdate.version}</span>
+                <p className="flex flex-wrap items-center gap-2 font-medium text-ink">
+                  <AlertTriangle size={15} className="shrink-0 text-accent" aria-hidden />
+                  <span>
+                    检测到新版本 <span className="aph-tabular font-mono">v{activeUpdate.version}</span>
+                  </span>
                   {!updateState?.updaterSupported && (
-                    <span className="ml-2 text-xs font-normal text-[var(--status-warning)]">
+                    <span className="text-xs font-normal text-[var(--status-warning)]">
                       （当前为开发构建或尚未配置验签公钥，请前往 Releases 页面下载安装）
                     </span>
                   )}
@@ -710,9 +771,12 @@ export default function SettingsView({
 
             {updatePhase === "downloading" && (
               <div className="aph-card-inset mt-4 grid gap-2 p-4">
-                <div className="flex items-center justify-between gap-2 text-xs text-muted" role="status">
+                <div
+                  className="flex items-center justify-between gap-2 text-xs text-muted"
+                  role="status"
+                >
                   <span>正在下载更新包并进行 Minisign 签名校验…</span>
-                  <span className="font-mono tabular-nums text-ink">
+                  <span className="aph-tabular font-mono text-ink">
                     {formatBytes(updateState?.downloadedBytes ?? 0)}
                     {updateState?.totalBytes ? ` / ${formatBytes(updateState.totalBytes)}` : ""}
                     {downloadPercent !== null ? ` (${downloadPercent}%)` : ""}
@@ -747,10 +811,14 @@ export default function SettingsView({
 
             {updatePhase === "installing" && (
               <p
-                className="aph-banner-accent mt-4 flex items-center gap-2 px-3.5 py-2.5 text-sm font-medium text-accent"
+                className="aph-banner-accent mt-4 flex items-center gap-2 px-3.5 py-2.5 text-sm font-medium text-accent-text"
                 role="status"
               >
-                <RefreshCw size={15} className="shrink-0 animate-spin" aria-hidden />
+                <Loader2
+                  size={15}
+                  className="shrink-0 animate-spin motion-reduce:animate-none"
+                  aria-hidden
+                />
                 <span>正在停止内核并拉起安装程序…</span>
               </p>
             )}
@@ -760,7 +828,7 @@ export default function SettingsView({
                 className="aph-banner-danger mt-4 flex items-start gap-2 px-3.5 py-2.5 text-sm"
                 role="alert"
               >
-                <AlertTriangle size={16} className="mt-0.5 shrink-0" aria-hidden />
+                <XCircle size={16} className="mt-0.5 shrink-0" aria-hidden />
                 <span>{updateError || updateState?.error}</span>
               </div>
             )}

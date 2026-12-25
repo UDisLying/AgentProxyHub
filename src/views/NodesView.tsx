@@ -1,5 +1,8 @@
 import {
+  AlertOctagon,
+  AlertTriangle,
   Check,
+  CheckCircle2,
   ChevronDown,
   ChevronUp,
   Gauge,
@@ -8,6 +11,7 @@ import {
   Search,
   Sparkles,
   X,
+  XCircle,
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import {
@@ -20,35 +24,75 @@ import {
   type MihomoNodes,
 } from "../api/mihomo";
 import { getSettings } from "../api/tauri";
+import type { UiThemePreset } from "../appearance";
 
 type Delay = number | null | "error";
 type Action = "loading" | "saving" | "refreshing" | "testing" | "selecting";
 
 export interface NodesViewProps {
+  uiPreset: UiThemePreset;
   corePid: number | null;
   onSelectedNodeChange?: (node: string) => void;
 }
 
-function renderDelayBadge(value: Delay | undefined) {
-  if (value === undefined) {
-    return <span className="font-mono text-xs text-tertiary">—</span>;
-  }
-  if (value === null) {
-    return <span className="aph-badge aph-badge-danger">不可达</span>;
-  }
-  if (value === "error") {
-    return <span className="aph-badge aph-badge-danger">失败</span>;
-  }
-  const tone =
-    value < 120
-      ? "aph-badge-success"
-      : value <= 300
-        ? "aph-badge-warning"
-        : "aph-badge-danger";
-  return <span className={`aph-badge ${tone}`}>{value} ms</span>;
+function formatCount(count: number, unit: string): string {
+  return `${count}\u00A0${unit}`;
 }
 
-export default function NodesView({ corePid, onSelectedNodeChange }: NodesViewProps) {
+function formatMs(ms: number): string {
+  return `${ms}\u00A0ms`;
+}
+
+function renderDelayBadge(value: Delay | undefined, prefix?: string) {
+  if (value === undefined) {
+    return (
+      <span className="aph-tabular font-mono text-xs text-muted">
+        {prefix ? `${prefix} —` : "—"}
+      </span>
+    );
+  }
+  if (value === null) {
+    return (
+      <span className="aph-badge aph-badge-danger">
+        <XCircle size={11} aria-hidden />
+        <span>{prefix ? `${prefix} 不可达` : "不可达"}</span>
+      </span>
+    );
+  }
+  if (value === "error") {
+    return (
+      <span className="aph-badge aph-badge-danger">
+        <XCircle size={11} aria-hidden />
+        <span>{prefix ? `${prefix} 失败` : "失败"}</span>
+      </span>
+    );
+  }
+  const text = prefix ? `${prefix} ${formatMs(value)}` : formatMs(value);
+  if (value < 120) {
+    return (
+      <span className="aph-badge aph-badge-success aph-tabular font-mono">
+        <CheckCircle2 size={11} aria-hidden />
+        <span>{text}</span>
+      </span>
+    );
+  }
+  if (value <= 300) {
+    return (
+      <span className="aph-badge aph-badge-warning aph-tabular font-mono">
+        <AlertTriangle size={11} aria-hidden />
+        <span>{text}</span>
+      </span>
+    );
+  }
+  return (
+    <span className="aph-badge aph-badge-danger aph-tabular font-mono">
+      <AlertOctagon size={11} aria-hidden />
+      <span>{text}</span>
+    </span>
+  );
+}
+
+export default function NodesView({ uiPreset, corePid, onSelectedNodeChange }: NodesViewProps) {
   const [configured, setConfigured] = useState(false);
   const [subscriptionHost, setSubscriptionHost] = useState<string | null>(null);
   const [rememberedNode, setRememberedNode] = useState<string | null>(null);
@@ -196,29 +240,360 @@ export default function NodesView({ corePid, onSelectedNodeChange }: NodesViewPr
 
   const totalCount = proxies.length;
 
+  /* ==================== Option B: matte-rail (Master-Detail Split) ==================== */
+  if (uiPreset === "matte-rail") {
+    return (
+      <div className="aph-nodes-split">
+        <section aria-labelledby="nodes-title" className="aph-nodes-master">
+          <header className="flex flex-wrap items-center gap-2.5 border-b border-[var(--border-default)] bg-[var(--bg-canvas)] px-4 py-2.5">
+            <div className="flex shrink-0 items-center gap-2">
+              <h1
+                id="nodes-title"
+                className="text-[var(--text-lg)] font-semibold tracking-tight text-ink"
+              >
+                节点
+              </h1>
+              {corePid !== null && nodes !== undefined && (
+                <span className="aph-badge aph-badge-neutral aph-tabular">
+                  {formatCount(totalCount, "个")}
+                </span>
+              )}
+            </div>
+
+            <div className="relative min-w-40 flex-1">
+              <Search
+                size={14}
+                aria-hidden
+                className="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 text-muted"
+              />
+              <input
+                type="text"
+                role="searchbox"
+                autoComplete="off"
+                spellCheck={false}
+                value={query}
+                onChange={(event) => setQuery(event.target.value)}
+                onKeyDown={(event) => {
+                  if (event.key === "Escape" && query) {
+                    event.preventDefault();
+                    setQuery("");
+                  }
+                }}
+                placeholder="搜索节点名称或协议…"
+                aria-label="搜索节点"
+                disabled={corePid === null || proxies.length === 0}
+                className={`aph-input pl-8! ${query ? "pr-8!" : ""}`}
+              />
+              {query && (
+                <button
+                  type="button"
+                  onClick={() => setQuery("")}
+                  aria-label="清空搜索"
+                  className="absolute top-1/2 right-1.5 grid size-6 -translate-y-1/2 cursor-pointer place-items-center rounded-[var(--radius-sm)] text-muted transition-colors hover:bg-[var(--bg-hover)] hover:text-ink focus-visible:outline-2 focus-visible:outline-[var(--border-focus)]"
+                >
+                  <X size={13} aria-hidden />
+                </button>
+              )}
+            </div>
+          </header>
+
+          <div className="aph-scroll flex-1 overflow-y-auto bg-[var(--bg-canvas)]">
+            {baseRows.length === 0 ? (
+              <div className="px-5 py-10 text-center text-sm text-muted">
+                {action === "loading"
+                  ? "正在读取节点…"
+                  : corePid === null
+                    ? "启动内核后即可查看和切换节点（重启后会自动恢复上次选择的节点）。"
+                    : autoAvailable
+                      ? "暂无其他可用节点，可以更新订阅后重试。"
+                      : configured
+                        ? "暂无节点，可以更新订阅后重试。"
+                        : "在右侧保存订阅链接后，节点将显示在这里。"}
+              </div>
+            ) : filteredRows.length === 0 ? (
+              <div className="flex flex-col items-center gap-3 px-5 py-10 text-center">
+                <p className="text-sm text-muted">未找到匹配 “{query.trim()}” 的节点。</p>
+                <button type="button" className="aph-btn-secondary" onClick={() => setQuery("")}>
+                  清空搜索
+                </button>
+              </div>
+            ) : (
+              <ul aria-label="可用节点列表" className="divide-y divide-[var(--border-subtle)]">
+                {filteredRows.map(({ name, type }) => {
+                  const selected = nodes?.selected === name;
+                  const delay = delays.get(name);
+                  const geminiDelay = geminiDelays.get(name);
+                  return (
+                    <li
+                      key={name}
+                      className={`flex flex-wrap items-center justify-between gap-2.5 px-4 py-2.5 transition-colors min-[560px]:flex-nowrap ${
+                        selected
+                          ? "bg-[var(--bg-selected)]"
+                          : "hover:bg-[var(--surface-row-hover)]"
+                      }`}
+                    >
+                      <div className="min-w-0 flex-1">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="wrap-anywhere text-sm font-medium text-ink">{name}</span>
+                          <span className="font-mono text-[11px] uppercase text-muted">{type}</span>
+                        </div>
+                        <div className="mt-1 flex flex-wrap items-center gap-1.5 min-[560px]:hidden">
+                          {renderDelayBadge(delay)}
+                          {name !== "Agent-Auto" && renderDelayBadge(geminiDelay, "G")}
+                        </div>
+                      </div>
+
+                      <div className="flex shrink-0 items-center gap-2">
+                        <div className="hidden items-center gap-1.5 min-[560px]:flex">
+                          {renderDelayBadge(delay)}
+                          {name !== "Agent-Auto" && renderDelayBadge(geminiDelay, "G")}
+                        </div>
+
+                        {selected ? (
+                          <span className="aph-badge aph-badge-success">
+                            <Check size={12} aria-hidden />
+                            <span>已选</span>
+                          </span>
+                        ) : (
+                          <button
+                            type="button"
+                            className="aph-btn-secondary h-7 min-h-0 px-2.5 text-xs"
+                            disabled={busy}
+                            onClick={() => choose(name)}
+                            aria-label={`切换到 ${name}`}
+                          >
+                            切换
+                          </button>
+                        )}
+                      </div>
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
+          </div>
+        </section>
+
+        <aside aria-label="节点操作与订阅配置" className="aph-nodes-inspector aph-scroll">
+          <div className="flex flex-col gap-3 p-3.5">
+            <div className="grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                className="aph-btn-secondary h-7 min-h-0 w-full px-2.5 text-xs"
+                disabled={busy || corePid === null || !configured}
+                onClick={refresh}
+              >
+                <RefreshCw
+                  size={13}
+                  aria-hidden
+                  className={
+                    action === "refreshing" ? "animate-spin motion-reduce:animate-none" : ""
+                  }
+                />
+                <span>{action === "refreshing" ? "更新中…" : "更新订阅"}</span>
+              </button>
+              <button
+                type="button"
+                className="aph-btn-secondary h-7 min-h-0 w-full px-2.5 text-xs"
+                disabled={busy || proxies.length === 0}
+                onClick={testAll}
+              >
+                <Gauge size={13} aria-hidden />
+                <span>{action === "testing" ? "测速中…" : "全部测速"}</span>
+              </button>
+            </div>
+
+            {notice && (
+              <p
+                role="status"
+                className="aph-banner-success flex items-start gap-1.5 px-2.5 py-2 text-xs"
+              >
+                <CheckCircle2 size={13} className="mt-0.5 shrink-0" aria-hidden />
+                <span>{notice}</span>
+              </p>
+            )}
+            {error && (
+              <p
+                role="alert"
+                className="aph-banner-danger flex items-start gap-1.5 px-2.5 py-2 text-xs"
+              >
+                <XCircle size={13} className="mt-0.5 shrink-0" aria-hidden />
+                <span>{error}</span>
+              </p>
+            )}
+
+            {autoAvailable && (
+              <section
+                aria-labelledby="agent-auto-title"
+                className="rounded-[var(--radius-md)] border border-[var(--accent-border)] bg-[var(--accent-muted)] p-3"
+              >
+                <div className="flex items-start justify-between gap-2">
+                  <div className="flex min-w-0 items-center gap-2">
+                    <span className="aph-brand-mark size-6 shrink-0">
+                      <Sparkles size={13} aria-hidden />
+                    </span>
+                    <h2 id="agent-auto-title" className="truncate text-xs font-semibold text-ink">
+                      Agent-Auto 自动优选
+                    </h2>
+                  </div>
+                  {autoDelay !== undefined && renderDelayBadge(autoDelay)}
+                </div>
+
+                <div className="mt-2 flex flex-wrap items-center gap-1.5 text-xs text-muted">
+                  <span>Gemini 优选：</span>
+                  <span className="aph-badge aph-badge-info max-w-full truncate font-mono">
+                    {nodes?.geminiAutoNode ?? "探测中…"}
+                  </span>
+                </div>
+
+                <div className="mt-2.5">
+                  {autoSelected ? (
+                    <span className="aph-badge aph-badge-success">
+                      <Check size={12} aria-hidden />
+                      <span>当前已选</span>
+                    </span>
+                  ) : (
+                    <button
+                      type="button"
+                      className="aph-btn-primary h-7 min-h-0 w-full px-2.5 text-xs"
+                      disabled={busy}
+                      onClick={() => choose("Agent-Auto")}
+                    >
+                      切换为自动优选
+                    </button>
+                  )}
+                </div>
+              </section>
+            )}
+
+            <section
+              aria-labelledby="subscription-title"
+              className="border-t border-[var(--border-subtle)] pt-3"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex min-w-0 items-center gap-1.5">
+                  <Link2 size={14} className="shrink-0 text-accent" aria-hidden />
+                  <h2 id="subscription-title" className="text-xs font-semibold text-ink">
+                    订阅配置
+                  </h2>
+                </div>
+                {configured && (
+                  <button
+                    type="button"
+                    className="aph-btn-ghost text-xs"
+                    aria-expanded={showSubForm}
+                    aria-controls="subscription-form"
+                    disabled={action === "saving"}
+                    onClick={() => setSubExpanded((previous) => !previous)}
+                  >
+                    {subExpanded ? (
+                      <>
+                        <ChevronUp size={13} aria-hidden />
+                        <span>收起</span>
+                      </>
+                    ) : (
+                      <>
+                        <ChevronDown size={13} aria-hidden />
+                        <span>替换订阅</span>
+                      </>
+                    )}
+                  </button>
+                )}
+              </div>
+
+              {configured ? (
+                <div className="mt-2 space-y-1 text-xs text-muted">
+                  <p>
+                    来源：
+                    <span className="font-mono text-ink">{subscriptionHost || "已配置"}</span>
+                  </p>
+                  {rememberedNode && (
+                    <p className="truncate" title={rememberedNode}>
+                      记忆节点：<span className="font-mono text-ink">{rememberedNode}</span>
+                    </p>
+                  )}
+                </div>
+              ) : (
+                <p className="mt-1.5 text-xs text-muted">尚未配置 Mihomo 订阅链接。</p>
+              )}
+
+              {showSubForm && (
+                <form id="subscription-form" className="mt-2.5 grid gap-2" onSubmit={save}>
+                  <label className="grid gap-1 text-xs text-muted">
+                    Mihomo 订阅链接
+                    <input
+                      type="password"
+                      autoComplete="off"
+                      spellCheck={false}
+                      value={url}
+                      onChange={(event) => setUrl(event.target.value)}
+                      placeholder={configured ? "输入新链接以替换…" : "https://…"}
+                      disabled={action === "saving"}
+                      required
+                      className="aph-input font-mono text-xs"
+                    />
+                  </label>
+                  <button
+                    type="submit"
+                    className="aph-btn-primary h-7 min-h-0 w-full px-2.5 text-xs"
+                    disabled={busy || !url.trim()}
+                  >
+                    {action === "saving" ? "正在保存…" : "保存订阅"}
+                  </button>
+                </form>
+              )}
+            </section>
+
+            <p className="hidden border-t border-[var(--border-subtle)] pt-3 text-[11px] leading-relaxed text-muted min-[760px]:block">
+              {corePid === null
+                ? "启动内核后可查看节点延迟并切换统一出口。"
+                : "所有托管应用共用同一出口节点；标记 G 的延迟为 Gemini 专线探测结果。"}
+            </p>
+          </div>
+        </aside>
+      </div>
+    );
+  }
+
+  /* ==================== matte-topbar / matte-dock / glass-island ==================== */
+  const isGlass = uiPreset === "glass-island";
+
   return (
-    <div className="space-y-4">
+    <div className={isGlass ? "space-y-4" : "space-y-3"}>
       <header className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex flex-wrap items-baseline gap-2.5">
-          <h1 className="text-2xl font-semibold tracking-tight text-ink">节点</h1>
+        <div className="flex flex-wrap items-center gap-2">
+          <h1
+            className={
+              isGlass
+                ? "text-2xl font-semibold tracking-tight text-ink"
+                : "text-[var(--text-xl)] font-semibold tracking-tight text-ink"
+            }
+          >
+            节点
+          </h1>
           {corePid !== null && nodes !== undefined && (
-            <span className="aph-badge aph-badge-neutral">{totalCount} 个节点</span>
+            <span className="aph-badge aph-badge-neutral aph-tabular">
+              {formatCount(totalCount, "个节点")}
+            </span>
           )}
         </div>
-        <p className="text-xs text-tertiary">
+        <p className="text-xs text-muted">
           {corePid === null
             ? "内核未启动，启动后可查看与切换节点"
             : "统一出口 IP，支持 Gemini 延迟探测与自动优选"}
         </p>
       </header>
 
-      <section className="aph-card p-4" aria-labelledby="subscription-title">
+      <section className={isGlass ? "aph-card p-4" : "aph-card px-4 py-3"} aria-labelledby="subscription-title">
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2.5">
-            <span className="grid size-8 shrink-0 place-items-center rounded-lg border border-line-subtle bg-tint text-accent">
-              <Link2 size={16} aria-hidden />
+          <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
+            <span className="grid size-7 shrink-0 place-items-center rounded-[var(--radius-sm)] border border-[var(--accent-border)] bg-tint text-accent">
+              <Link2 size={14} aria-hidden />
             </span>
-            <h2 id="subscription-title" className={configured ? "sr-only" : "text-sm font-semibold text-ink"}>
+            <h2
+              id="subscription-title"
+              className={configured ? "sr-only" : "text-sm font-semibold text-ink"}
+            >
               订阅配置
             </h2>
             {configured ? (
@@ -233,13 +608,13 @@ export default function NodesView({ corePid, onSelectedNodeChange }: NodesViewPr
                 )}
               </div>
             ) : (
-              <span className="text-xs text-tertiary">尚未配置 Mihomo 订阅链接</span>
+              <span className="text-xs text-muted">尚未配置 Mihomo 订阅链接</span>
             )}
           </div>
           {configured && (
             <button
               type="button"
-              className="aph-btn-secondary shrink-0"
+              className={`aph-btn-secondary shrink-0${isGlass ? "" : " h-7 min-h-0 px-2.5 text-xs"}`}
               aria-expanded={showSubForm}
               aria-controls="subscription-form"
               disabled={action === "saving"}
@@ -247,13 +622,13 @@ export default function NodesView({ corePid, onSelectedNodeChange }: NodesViewPr
             >
               {subExpanded ? (
                 <>
-                  <ChevronUp size={15} aria-hidden />
-                  收起
+                  <ChevronUp size={13} aria-hidden />
+                  <span>收起</span>
                 </>
               ) : (
                 <>
-                  <ChevronDown size={15} aria-hidden />
-                  替换订阅
+                  <ChevronDown size={13} aria-hidden />
+                  <span>替换订阅</span>
                 </>
               )}
             </button>
@@ -263,10 +638,10 @@ export default function NodesView({ corePid, onSelectedNodeChange }: NodesViewPr
         {showSubForm && (
           <form
             id="subscription-form"
-            className="mt-3 flex flex-wrap items-end gap-2.5 border-t border-line-subtle pt-3"
+            className="mt-3 flex flex-wrap items-end gap-2 border-t border-line-subtle pt-3"
             onSubmit={save}
           >
-            <label className="grid min-w-48 flex-1 gap-1.5 text-xs font-medium text-muted">
+            <label className="grid min-w-44 flex-1 gap-1 text-xs font-medium text-muted">
               Mihomo 订阅链接
               <input
                 type="password"
@@ -287,23 +662,28 @@ export default function NodesView({ corePid, onSelectedNodeChange }: NodesViewPr
         )}
 
         {notice && (
-          <p role="status" className="aph-banner-success mt-3 px-3 py-2 text-xs">
-            {notice}
+          <p role="status" className="aph-banner-success mt-3 flex items-center gap-2 px-3 py-2 text-xs">
+            <CheckCircle2 size={14} className="shrink-0" aria-hidden />
+            <span>{notice}</span>
           </p>
         )}
         {error && (
-          <p role="alert" className="aph-banner-danger mt-3 px-3 py-2 text-xs">
-            {error}
+          <p role="alert" className="aph-banner-danger mt-3 flex items-center gap-2 px-3 py-2 text-xs">
+            <XCircle size={15} className="shrink-0" aria-hidden />
+            <span>{error}</span>
           </p>
         )}
       </section>
 
       {autoAvailable && (
-        <section className="aph-hero-card p-4" aria-labelledby="agent-auto-title">
+        <section
+          className={isGlass ? "aph-hero-card p-4" : "aph-banner-accent px-4 py-3"}
+          aria-labelledby="agent-auto-title"
+        >
           <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="flex min-w-0 items-center gap-3">
-              <span className="aph-brand-mark size-9 shrink-0">
-                <Sparkles size={17} aria-hidden />
+            <div className="flex min-w-0 items-center gap-2.5">
+              <span className={`aph-brand-mark shrink-0 ${isGlass ? "size-9" : "size-8"}`}>
+                <Sparkles size={isGlass ? 17 : 15} aria-hidden />
               </span>
               <div className="min-w-0">
                 <div className="flex flex-wrap items-center gap-2">
@@ -314,7 +694,7 @@ export default function NodesView({ corePid, onSelectedNodeChange }: NodesViewPr
                     <span title="通用延迟">{renderDelayBadge(autoDelay)}</span>
                   )}
                 </div>
-                <p className="mt-1 flex flex-wrap items-center gap-1.5 text-xs text-muted">
+                <p className="mt-0.5 flex flex-wrap items-center gap-1.5 text-xs text-muted">
                   <span>Gemini 优选出口：</span>
                   <span className="aph-badge aph-badge-info font-mono">
                     {nodes?.geminiAutoNode ?? "探测中…"}
@@ -325,13 +705,13 @@ export default function NodesView({ corePid, onSelectedNodeChange }: NodesViewPr
             <div className="shrink-0">
               {autoSelected ? (
                 <span className="aph-badge aph-badge-success">
-                  <Check size={13} aria-hidden />
-                  当前已选
+                  <Check size={12} aria-hidden />
+                  <span>当前已选</span>
                 </span>
               ) : (
                 <button
                   type="button"
-                  className="aph-btn-primary"
+                  className={`aph-btn-primary${isGlass ? "" : " h-7 min-h-0 px-2.5 text-xs"}`}
                   disabled={busy}
                   onClick={() => choose("Agent-Auto")}
                 >
@@ -343,12 +723,12 @@ export default function NodesView({ corePid, onSelectedNodeChange }: NodesViewPr
         </section>
       )}
 
-      <div className="flex flex-wrap items-center justify-between gap-2.5">
-        <div className="relative min-w-52 flex-1 max-w-sm">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="relative min-w-44 max-w-sm flex-1">
           <Search
-            size={15}
+            size={14}
             aria-hidden
-            className="pointer-events-none absolute top-1/2 left-3 -translate-y-1/2 text-tertiary"
+            className="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 text-muted"
           />
           <input
             type="text"
@@ -366,14 +746,14 @@ export default function NodesView({ corePid, onSelectedNodeChange }: NodesViewPr
             placeholder="搜索节点名称或协议类型…"
             aria-label="搜索节点"
             disabled={corePid === null || proxies.length === 0}
-            className={`aph-input pl-9! ${query ? "pr-8!" : ""}`}
+            className={`aph-input pl-8! ${query ? "pr-8!" : ""}`}
           />
           {query && (
             <button
               type="button"
               onClick={() => setQuery("")}
               aria-label="清空搜索"
-              className="absolute top-1/2 right-1.5 grid size-6 -translate-y-1/2 cursor-pointer place-items-center rounded text-tertiary transition-colors hover:bg-[var(--bg-hover)] hover:text-ink focus-visible:outline-2 focus-visible:outline-[var(--border-focus)]"
+              className="absolute top-1/2 right-1.5 grid size-6 -translate-y-1/2 cursor-pointer place-items-center rounded-[var(--radius-sm)] text-muted transition-colors hover:bg-[var(--bg-hover)] hover:text-ink focus-visible:outline-2 focus-visible:outline-[var(--border-focus)]"
             >
               <X size={13} aria-hidden />
             </button>
@@ -382,25 +762,27 @@ export default function NodesView({ corePid, onSelectedNodeChange }: NodesViewPr
         <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
-            className="aph-btn-secondary"
+            className={`aph-btn-secondary${isGlass ? "" : " h-7 min-h-0 px-2.5 text-xs"}`}
             disabled={busy || corePid === null || !configured}
             onClick={refresh}
           >
             <RefreshCw
-              size={15}
+              size={13}
               aria-hidden
-              className={action === "refreshing" ? "animate-spin motion-reduce:animate-none" : ""}
+              className={
+                action === "refreshing" ? "animate-spin motion-reduce:animate-none" : ""
+              }
             />
-            {action === "refreshing" ? "正在更新…" : "更新订阅"}
+            <span>{action === "refreshing" ? "正在更新…" : "更新订阅"}</span>
           </button>
           <button
             type="button"
-            className="aph-btn-secondary"
+            className={`aph-btn-secondary${isGlass ? "" : " h-7 min-h-0 px-2.5 text-xs"}`}
             disabled={busy || proxies.length === 0}
             onClick={testAll}
           >
-            <Gauge size={15} aria-hidden />
-            {action === "testing" ? "正在测速…" : "全部测速"}
+            <Gauge size={13} aria-hidden />
+            <span>{action === "testing" ? "正在测速…" : "全部测速"}</span>
           </button>
         </div>
       </div>
@@ -411,7 +793,7 @@ export default function NodesView({ corePid, onSelectedNodeChange }: NodesViewPr
         </h2>
 
         {baseRows.length === 0 ? (
-          <div className="px-5 py-8 text-center text-sm text-muted">
+          <div className="px-4 py-8 text-center text-sm text-muted">
             {action === "loading"
               ? "正在读取节点…"
               : corePid === null
@@ -423,83 +805,103 @@ export default function NodesView({ corePid, onSelectedNodeChange }: NodesViewPr
                     : "保存订阅链接后，节点将显示在这里。"}
           </div>
         ) : filteredRows.length === 0 ? (
-          <div className="flex flex-col items-center gap-3 px-5 py-8 text-center">
+          <div className="flex flex-col items-center gap-3 px-4 py-8 text-center">
             <p className="text-sm text-muted">未找到匹配 “{query.trim()}” 的节点。</p>
-            <button type="button" className="aph-btn-secondary" onClick={() => setQuery("")}>
+            <button
+              type="button"
+              className={`aph-btn-secondary${isGlass ? "" : " h-7 min-h-0 px-2.5 text-xs"}`}
+              onClick={() => setQuery("")}
+            >
               清空搜索
             </button>
           </div>
         ) : (
-          <div className="aph-scroll overflow-x-auto">
-            <table className="w-full min-w-[520px] table-fixed text-sm">
-              <thead className="border-b border-line bg-[var(--surface-inset)] text-left text-xs text-muted">
-                <tr>
-                  <th scope="col" className="px-4 py-2.5 font-medium">
-                    节点
-                  </th>
-                  <th scope="col" className="w-28 py-2.5 font-medium">
-                    通用延迟
-                  </th>
-                  <th scope="col" className="w-28 py-2.5 font-medium">
-                    Gemini
-                  </th>
-                  <th scope="col" className="w-24 px-4 py-2.5 text-right font-medium">
-                    状态
-                  </th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-line-subtle">
-                {filteredRows.map(({ name, type }) => {
-                  const selected = nodes?.selected === name;
-                  const delay = delays.get(name);
-                  const geminiDelay = geminiDelays.get(name);
-                  return (
-                    <tr
-                      key={name}
-                      className={
-                        selected
-                          ? "bg-[var(--bg-selected)] transition-colors"
-                          : "transition-colors hover:bg-[var(--surface-row-hover)]"
-                      }
-                    >
-                      <th scope="row" className="px-4 py-2.5 text-left font-medium text-ink">
-                        <span className="block wrap-anywhere">{name}</span>
-                        <span className="mt-0.5 block text-xs font-normal text-tertiary">
+          <table className="w-full table-fixed text-sm">
+            <thead className="border-b border-line bg-[var(--surface-inset)] text-left text-xs text-muted">
+              <tr>
+                <th scope="col" className="px-4 py-2.5 font-medium">
+                  节点
+                </th>
+                <th scope="col" className="hidden w-28 py-2.5 font-medium min-[641px]:table-cell">
+                  通用延迟
+                </th>
+                <th scope="col" className="hidden w-28 py-2.5 font-medium min-[641px]:table-cell">
+                  Gemini
+                </th>
+                <th scope="col" className="w-20 px-4 py-2.5 text-right font-medium">
+                  操作
+                </th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-line-subtle">
+              {filteredRows.map(({ name, type }) => {
+                const selected = nodes?.selected === name;
+                const delay = delays.get(name);
+                const geminiDelay = geminiDelays.get(name);
+                return (
+                  <tr
+                    key={name}
+                    className={
+                      selected
+                        ? "bg-[var(--bg-selected)] transition-colors"
+                        : "transition-colors hover:bg-[var(--surface-row-hover)]"
+                    }
+                  >
+                    <th scope="row" className="px-4 py-2.5 text-left font-medium text-ink">
+                      <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                        <span className="wrap-anywhere">{name}</span>
+                        <span className="font-mono text-[11px] font-normal text-muted">
                           {type}
                         </span>
-                      </th>
-                      <td className="py-2.5">{renderDelayBadge(delay)}</td>
-                      <td className="py-2.5">
-                        {name === "Agent-Auto" ? (
-                          <span className="aph-badge aph-badge-info">自动优选</span>
-                        ) : (
-                          renderDelayBadge(geminiDelay)
-                        )}
-                      </td>
-                      <td className="px-4 py-2.5 text-right">
-                        {selected ? (
-                          <span className="aph-badge aph-badge-success">
-                            <Check size={13} aria-hidden />
-                            已选
-                          </span>
-                        ) : (
-                          <button
-                            type="button"
-                            className="aph-btn-secondary"
-                            disabled={busy}
-                            onClick={() => choose(name)}
-                            aria-label={"切换到 " + name}
-                          >
-                            切换
-                          </button>
-                        )}
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          </div>
+                      </div>
+                      <div className="mt-1 flex flex-wrap items-center gap-2 min-[641px]:hidden">
+                        <span className="inline-flex items-center gap-1 text-[11px] font-normal text-muted">
+                          <span>通用</span>
+                          {renderDelayBadge(delay)}
+                        </span>
+                        <span className="inline-flex items-center gap-1 text-[11px] font-normal text-muted">
+                          <span>Gemini</span>
+                          {name === "Agent-Auto" ? (
+                            <span className="aph-badge aph-badge-info">自动优选</span>
+                          ) : (
+                            renderDelayBadge(geminiDelay)
+                          )}
+                        </span>
+                      </div>
+                    </th>
+                    <td className="hidden py-2.5 min-[641px]:table-cell">
+                      {renderDelayBadge(delay)}
+                    </td>
+                    <td className="hidden py-2.5 min-[641px]:table-cell">
+                      {name === "Agent-Auto" ? (
+                        <span className="aph-badge aph-badge-info">自动优选</span>
+                      ) : (
+                        renderDelayBadge(geminiDelay)
+                      )}
+                    </td>
+                    <td className="px-4 py-2.5 text-right">
+                      {selected ? (
+                        <span className="aph-badge aph-badge-success">
+                          <Check size={12} aria-hidden />
+                          <span>已选</span>
+                        </span>
+                      ) : (
+                        <button
+                          type="button"
+                          className="aph-btn-secondary h-7 min-h-0 px-2.5 text-xs"
+                          disabled={busy}
+                          onClick={() => choose(name)}
+                          aria-label={"切换到 " + name}
+                        >
+                          切换
+                        </button>
+                      )}
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
         )}
       </section>
     </div>

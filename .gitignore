@@ -5,3 +5,4 @@ src-tauri/binaries/*.exe
 src-tauri/binaries/*.dll
 src-tauri/gen/
 *.local
+artifacts/

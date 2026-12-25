@@ -42,9 +42,13 @@ import {
   subscribeSystemTheme,
   type AppearanceConfig,
 } from "./appearance";
+import BottomDock from "./components/BottomDock";
+import IconRail from "./components/IconRail";
 import Sidebar from "./components/Sidebar";
 import StatusBar from "./components/StatusBar";
+import TabStrip from "./components/TabStrip";
 import TitleBar from "./components/TitleBar";
+import TopControlDeck from "./components/TopControlDeck";
 import {
   dangerBtn,
   primaryBtn,
@@ -96,6 +100,7 @@ export default function App() {
   const [autoStartCore, setAutoStartCore] = useState(false);
   const [autoCheckUpdates, setAutoCheckUpdates] = useState(true);
   const [activeNode, setActiveNode] = useState<string | null>(null);
+  const [geminiAutoNode, setGeminiAutoNode] = useState<string | null>(null);
   const [runningAgentsCount, setRunningAgentsCount] = useState(0);
 
   const [updateState, setUpdateState] = useState<UpdateState | null>(null);
@@ -155,6 +160,13 @@ export default function App() {
     window.addEventListener("keydown", onKey, true);
     return () => window.removeEventListener("keydown", onKey, true);
   }, [sidebarOpen]);
+
+  // Close glass-island sidebar drawer when switching to another preset.
+  useEffect(() => {
+    if (appearance.uiPreset !== "glass-island") {
+      setSidebarOpen(false);
+    }
+  }, [appearance.uiPreset]);
 
   // Scroll main content back to top when switching views.
   useEffect(() => {
@@ -333,8 +345,13 @@ export default function App() {
     let cancelled = false;
     void listNodes()
       .then((res) => {
-        if (!cancelled && res.selected) {
-          setActiveNode(res.selected);
+        if (!cancelled) {
+          if (res.selected) {
+            setActiveNode(res.selected);
+          }
+          if (res.geminiAutoNode !== undefined) {
+            setGeminiAutoNode(res.geminiAutoNode);
+          }
         }
       })
       .catch(() => {
@@ -555,13 +572,104 @@ export default function App() {
         updatePhase === "installing"),
   );
 
+  const uiPreset = appearance.uiPreset;
+  const isSplitView = uiPreset === "matte-rail" && (view === "overview" || view === "nodes");
+
+  const activeViewContent =
+    view === "overview" ? (
+      <OverviewView
+        uiPreset={uiPreset}
+        status={status}
+        pending={pending}
+        error={error}
+        portWarning={portWarning}
+        selfTest={selfTest}
+        routingMode={routingMode}
+        directRuleCount={directRuleCount}
+        activeNode={activeNode}
+        geminiAutoNode={geminiAutoNode}
+        runningAgentsCount={runningAgentsCount}
+        hasVisibleUpdate={hasVisibleUpdate}
+        activeUpdate={activeUpdate}
+        updatePhase={updatePhase}
+        updateState={updateState}
+        onToggleCore={() => void toggleCore()}
+        onRunSelfTest={() => void runSelfTest()}
+        onNavigate={navigate}
+        onDownloadUpdate={() => void handleDownloadUpdate()}
+        onSkipUpdate={(version) => void handleSkipVersion(version)}
+        onOpenRelease={(url) => void handleOpenRelease(url)}
+        onToggleInstallOnExit={(enabled) => void handleToggleInstallOnExit(enabled)}
+        onInstallUpdate={() => void handleInstallUpdateClick()}
+      />
+    ) : view === "nodes" ? (
+      <NodesView
+        key={corePid ?? "offline"}
+        uiPreset={uiPreset}
+        corePid={corePid}
+        onSelectedNodeChange={(node) => setActiveNode(node)}
+      />
+    ) : view === "agents" ? (
+      <AgentsView
+        uiPreset={uiPreset}
+        coreRunning={running}
+        onRunningCountChange={(count) => setRunningAgentsCount(count)}
+      />
+    ) : view === "logs" ? (
+      <LogsView key={corePid ?? "offline"} coreRunning={running} />
+    ) : (
+      <SettingsView
+        section={settingsSection}
+        onSectionChange={setSettingsSection}
+        appearance={appearance}
+        resolvedTheme={resolvedTheme}
+        onAppearanceChange={setAppearance}
+        mixedPortInput={mixedPortInput}
+        routingMode={routingMode}
+        directRulesText={directRulesText}
+        autoStartOnBoot={autoStartOnBoot}
+        autoStartCore={autoStartCore}
+        autoCheckUpdates={autoCheckUpdates}
+        pending={pending}
+        error={error}
+        notice={notice}
+        onMixedPortChange={setMixedPortInput}
+        onRoutingModeChange={setRoutingMode}
+        onDirectRulesChange={setDirectRulesText}
+        onAutoStartOnBootChange={setAutoStartOnBoot}
+        onAutoStartCoreChange={setAutoStartCore}
+        onAutoCheckUpdatesChange={setAutoCheckUpdates}
+        onSubmitSettings={(e) => void submitSettings(e)}
+        updateState={updateState}
+        updateError={updateError}
+        onCheckUpdates={() => void handleCheckUpdates()}
+        onDownloadUpdate={() => void handleDownloadUpdate()}
+        onInstallUpdate={() => void handleInstallUpdateClick()}
+        onToggleInstallOnExit={(enabled) => void handleToggleInstallOnExit(enabled)}
+        onSkipVersion={(version) => void handleSkipVersion(version)}
+        onOpenRelease={(url) => void handleOpenRelease(url)}
+      />
+    );
+
+  const mainContent = isSplitView ? (
+    activeViewContent
+  ) : (
+    <div ref={mainScrollRef} className="aph-main-scroll aph-scroll">
+      <div className="mx-auto max-w-5xl">{activeViewContent}</div>
+    </div>
+  );
+
   return (
     <div className="aph-viewport">
-      <div className="aph-ambient" aria-hidden="true" />
+      {uiPreset === "glass-island" && <div className="aph-ambient" aria-hidden="true" />}
 
       <TitleBar
-        currentVersion={updateState?.currentVersion}
+        uiPreset={uiPreset}
+        view={view}
+        onSelectView={(next) => navigate(next)}
+        runningAgentsCount={runningAgentsCount}
         hasVisibleUpdate={hasVisibleUpdate}
+        currentVersion={updateState?.currentVersion}
         activeUpdateVersion={activeUpdate?.version}
         resolvedTheme={resolvedTheme}
         isNarrow={isNarrow}
@@ -571,28 +679,10 @@ export default function App() {
         onToggleTheme={handleToggleTheme}
       />
 
-      <div className="aph-shell-body">
-        {!isNarrow && (
-          <Sidebar
-            view={view}
-            onSelectView={(next) => navigate(next)}
-            runningAgentsCount={runningAgentsCount}
-            hasVisibleUpdate={hasVisibleUpdate}
-            status={status}
-            pending={pending}
-            onToggleCore={() => void toggleCore()}
-          />
-        )}
-
-        {isNarrow && sidebarOpen && (
-          <>
-            <button
-              type="button"
-              aria-label="关闭导航菜单"
-              className="aph-drawer-backdrop border-0 p-0"
-              onClick={() => setSidebarOpen(false)}
-            />
-            <Sidebar
+      {uiPreset === "matte-rail" && (
+        <>
+          <div className="aph-shell-body">
+            <IconRail
               view={view}
               onSelectView={(next) => navigate(next)}
               runningAgentsCount={runningAgentsCount}
@@ -600,95 +690,115 @@ export default function App() {
               status={status}
               pending={pending}
               onToggleCore={() => void toggleCore()}
-              className="aph-sidebar-drawer"
             />
-          </>
-        )}
+            <main className="aph-main">{mainContent}</main>
+          </div>
+          <StatusBar
+            uiPreset={uiPreset}
+            status={status}
+            activeNode={activeNode}
+            routingMode={routingMode}
+            runningAgentsCount={runningAgentsCount}
+            currentVersion={updateState?.currentVersion}
+          />
+        </>
+      )}
 
-        <main className="aph-island aph-main-island">
-          <div ref={mainScrollRef} className="aph-main-scroll aph-scroll">
-            <div className="mx-auto max-w-5xl">
-              {view === "overview" ? (
-                <OverviewView
-                  status={status}
-                  pending={pending}
-                  error={error}
-                  portWarning={portWarning}
-                  selfTest={selfTest}
-                  routingMode={routingMode}
-                  directRuleCount={directRuleCount}
-                  activeNode={activeNode}
+      {uiPreset === "matte-topbar" && (
+        <>
+          <TopControlDeck
+            view={view}
+            onSelectView={(next) => navigate(next)}
+            runningAgentsCount={runningAgentsCount}
+            hasVisibleUpdate={hasVisibleUpdate}
+            status={status}
+            activeNode={activeNode}
+            pending={pending}
+            onToggleCore={() => void toggleCore()}
+            onRunSelfTest={() => void runSelfTest()}
+          />
+          <main className="aph-main">{mainContent}</main>
+          <StatusBar
+            uiPreset={uiPreset}
+            status={status}
+            activeNode={activeNode}
+            routingMode={routingMode}
+            runningAgentsCount={runningAgentsCount}
+            currentVersion={updateState?.currentVersion}
+          />
+        </>
+      )}
+
+      {uiPreset === "matte-dock" && (
+        <>
+          <main className="aph-main">{mainContent}</main>
+          <TabStrip
+            view={view}
+            onSelectView={(next) => navigate(next)}
+            runningAgentsCount={runningAgentsCount}
+            hasVisibleUpdate={hasVisibleUpdate}
+          />
+          <BottomDock
+            status={status}
+            activeNode={activeNode}
+            runningAgentsCount={runningAgentsCount}
+            pending={pending}
+            onToggleCore={() => void toggleCore()}
+            onRunSelfTest={() => void runSelfTest()}
+            onNavigate={navigate}
+          />
+        </>
+      )}
+
+      {uiPreset === "glass-island" && (
+        <>
+          <div className="aph-shell-body">
+            {!isNarrow && (
+              <Sidebar
+                view={view}
+                onSelectView={(next) => navigate(next)}
+                runningAgentsCount={runningAgentsCount}
+                hasVisibleUpdate={hasVisibleUpdate}
+                status={status}
+                pending={pending}
+                onToggleCore={() => void toggleCore()}
+              />
+            )}
+
+            {isNarrow && sidebarOpen && (
+              <>
+                <button
+                  type="button"
+                  aria-label="关闭导航菜单"
+                  className="aph-drawer-backdrop border-0 p-0"
+                  onClick={() => setSidebarOpen(false)}
+                />
+                <Sidebar
+                  view={view}
+                  onSelectView={(next) => navigate(next)}
                   runningAgentsCount={runningAgentsCount}
                   hasVisibleUpdate={hasVisibleUpdate}
-                  activeUpdate={activeUpdate}
-                  updatePhase={updatePhase}
-                  updateState={updateState}
-                  onToggleCore={() => void toggleCore()}
-                  onRunSelfTest={() => void runSelfTest()}
-                  onNavigate={navigate}
-                  onDownloadUpdate={() => void handleDownloadUpdate()}
-                  onSkipUpdate={(version) => void handleSkipVersion(version)}
-                  onOpenRelease={(url) => void handleOpenRelease(url)}
-                  onToggleInstallOnExit={(enabled) => void handleToggleInstallOnExit(enabled)}
-                  onInstallUpdate={() => void handleInstallUpdateClick()}
-                />
-              ) : view === "nodes" ? (
-                <NodesView
-                  key={corePid ?? "offline"}
-                  corePid={corePid}
-                  onSelectedNodeChange={(node) => setActiveNode(node)}
-                />
-              ) : view === "agents" ? (
-                <AgentsView
-                  coreRunning={running}
-                  onRunningCountChange={(count) => setRunningAgentsCount(count)}
-                />
-              ) : view === "logs" ? (
-                <LogsView key={corePid ?? "offline"} coreRunning={running} />
-              ) : (
-                <SettingsView
-                  section={settingsSection}
-                  onSectionChange={setSettingsSection}
-                  appearance={appearance}
-                  resolvedTheme={resolvedTheme}
-                  onAppearanceChange={setAppearance}
-                  mixedPortInput={mixedPortInput}
-                  routingMode={routingMode}
-                  directRulesText={directRulesText}
-                  autoStartOnBoot={autoStartOnBoot}
-                  autoStartCore={autoStartCore}
-                  autoCheckUpdates={autoCheckUpdates}
+                  status={status}
                   pending={pending}
-                  error={error}
-                  notice={notice}
-                  onMixedPortChange={setMixedPortInput}
-                  onRoutingModeChange={setRoutingMode}
-                  onDirectRulesChange={setDirectRulesText}
-                  onAutoStartOnBootChange={setAutoStartOnBoot}
-                  onAutoStartCoreChange={setAutoStartCore}
-                  onAutoCheckUpdatesChange={setAutoCheckUpdates}
-                  onSubmitSettings={(e) => void submitSettings(e)}
-                  updateState={updateState}
-                  updateError={updateError}
-                  onCheckUpdates={() => void handleCheckUpdates()}
-                  onDownloadUpdate={() => void handleDownloadUpdate()}
-                  onInstallUpdate={() => void handleInstallUpdateClick()}
-                  onToggleInstallOnExit={(enabled) => void handleToggleInstallOnExit(enabled)}
-                  onSkipVersion={(version) => void handleSkipVersion(version)}
-                  onOpenRelease={(url) => void handleOpenRelease(url)}
+                  onToggleCore={() => void toggleCore()}
+                  className="aph-sidebar-drawer"
                 />
-              )}
-            </div>
-          </div>
-        </main>
-      </div>
+              </>
+            )}
 
-      <StatusBar
-        status={status}
-        activeNode={activeNode}
-        runningAgentsCount={runningAgentsCount}
-        currentVersion={updateState?.currentVersion}
-      />
+            <main className="aph-island aph-main-island">{mainContent}</main>
+          </div>
+
+          <StatusBar
+            uiPreset="glass-island"
+            status={status}
+            activeNode={activeNode}
+            routingMode={routingMode}
+            runningAgentsCount={runningAgentsCount}
+            currentVersion={updateState?.currentVersion}
+          />
+        </>
+      )}
 
       {/* Exit confirmation modal */}
       <dialog
@@ -707,9 +817,9 @@ export default function App() {
             <AlertTriangle size={18} aria-hidden />
           </span>
           <div className="min-w-0 flex-1">
-            <h1 id={exitDialogTitleId} className="text-base font-semibold text-ink">
+            <h2 id={exitDialogTitleId} className="text-base font-semibold text-ink">
               检测到托管应用仍在运行
-            </h1>
+            </h2>
             <p className="mt-0.5 text-xs text-muted">
               当前有 {exitAgents.length} 个由 AgentProxyHub 启动的应用正在运行
             </p>
@@ -791,9 +901,9 @@ export default function App() {
             <AlertTriangle size={18} aria-hidden />
           </span>
           <div className="min-w-0 flex-1">
-            <h1 id={installDialogTitleId} className="text-base font-semibold text-ink">
+            <h2 id={installDialogTitleId} className="text-base font-semibold text-ink">
               安装更新前检测到托管应用仍在运行
-            </h1>
+            </h2>
             <p className="mt-0.5 text-xs text-muted">
               当前有 {installAgents.length} 个由 AgentProxyHub 启动的应用正在运行
             </p>

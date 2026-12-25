@@ -1,15 +1,19 @@
 import {
   AlertTriangle,
+  CheckCircle2,
   CircleStop,
   FolderOpen,
   Info,
+  Loader2,
   Package,
   Play,
   Plus,
   Radio,
   ScanSearch,
+  Square,
   Terminal,
   X,
+  XCircle,
 } from "lucide-react";
 import { useCallback, useEffect, useId, useRef, useState, type FormEvent } from "react";
 import {
@@ -34,8 +38,12 @@ import {
   type InstalledUwpApp,
 } from "../api/agents";
 import AgentIcon, { iconCacheKey } from "../components/AgentIcon";
-import { isTauriRuntime } from "../appearance";
+import { isTauriRuntime, type UiThemePreset } from "../appearance";
 import { dangerBtn, ghostBtn, primaryBtn, secondaryBtn, textInput } from "../components/ui";
+
+function formatCount(count: number, unit: string): string {
+  return `${count}\u00A0${unit}`;
+}
 
 function samePath(left: string, right: string) {
   return left.trim().toLowerCase() === right.trim().toLowerCase();
@@ -70,11 +78,16 @@ interface ConflictPrompt {
 }
 
 export interface AgentsViewProps {
+  uiPreset: UiThemePreset;
   coreRunning: boolean;
   onRunningCountChange?: (count: number) => void;
 }
 
-export default function AgentsView({ coreRunning, onRunningCountChange }: AgentsViewProps) {
+export default function AgentsView({
+  uiPreset,
+  coreRunning,
+  onRunningCountChange,
+}: AgentsViewProps) {
   const [agents, setAgents] = useState<AgentConfig[]>([]);
   const [running, setRunning] = useState<AgentStatus[]>([]);
   const [iconUrls, setIconUrls] = useState<Record<string, string>>({});
@@ -117,7 +130,10 @@ export default function AgentsView({ coreRunning, onRunningCountChange }: Agents
     const pool = [...agents, ...(detected ?? [])];
     if (pool.length === 0) return;
     const pendingRequests = pool
-      .filter((item) => Boolean(item.exePath.trim()) || (item.isUwp && Boolean(item.uwpPackageName.trim())))
+      .filter(
+        (item) =>
+          Boolean(item.exePath.trim()) || (item.isUwp && Boolean(item.uwpPackageName.trim())),
+      )
       .map((item) => ({
         key: iconCacheKey(item),
         exePath: item.exePath,
@@ -199,7 +215,6 @@ export default function AgentsView({ coreRunning, onRunningCountChange }: Agents
       }
     }
     void load();
-    // Periodically refresh live proxy connection hit counts for running agents.
     const poll = window.setInterval(() => {
       void refreshRunning().catch(() => {});
     }, 2000);
@@ -360,7 +375,7 @@ export default function AgentsView({ coreRunning, onRunningCountChange }: Agents
       setAgents(await getAgents());
       detectDialogRef.current?.close();
       setDetected(null);
-      setNotice(`已导入/更新 ${chosen.length} 个 Agent 配置。`);
+      setNotice(`已导入/更新 ${formatCount(chosen.length, "个")} Agent 配置。`);
     });
   }
 
@@ -417,23 +432,27 @@ export default function AgentsView({ coreRunning, onRunningCountChange }: Agents
 
   const draftIsBrowser = draft ? isBrowserExecutable(draft.exePath) : false;
   const isEditingExisting = draft ? agents.some(({ id }) => id === draft.id) : false;
+  const useLedgerLayout = uiPreset === "matte-rail" || uiPreset === "matte-dock";
 
   return (
     <div className="flex flex-col gap-4">
       <header className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex flex-wrap items-center gap-2.5">
-          <h1 className="text-xl font-semibold tracking-tight text-ink">托管应用</h1>
-          <span className="aph-badge aph-badge-neutral">{agents.length} 个已配置</span>
+        <div className="flex flex-wrap items-center gap-2">
+          <h1 className="text-[var(--text-xl)] font-semibold tracking-tight text-ink">托管应用</h1>
+          <span className="aph-badge aph-badge-neutral aph-tabular">
+            {formatCount(agents.length, "个")}已配置
+          </span>
           <span
             className={
-              "aph-badge " + (running.length > 0 ? "aph-badge-success" : "aph-badge-neutral")
+              running.length > 0 ? "aph-badge aph-badge-success" : "aph-badge aph-badge-neutral"
             }
           >
-            <span
-              className={"aph-dot " + (running.length > 0 ? "aph-dot-running" : "aph-dot-stopped")}
-              aria-hidden
-            />
-            {running.length} 个运行中
+            {running.length > 0 ? (
+              <CheckCircle2 size={11} strokeWidth={2.1} aria-hidden />
+            ) : (
+              <Square size={9} strokeWidth={2.2} aria-hidden />
+            )}
+            <span className="aph-tabular">{formatCount(running.length, "个")}运行中</span>
           </span>
         </div>
         <div className="flex flex-wrap items-center gap-2">
@@ -443,8 +462,8 @@ export default function AgentsView({ coreRunning, onRunningCountChange }: Agents
             disabled={!!busy || !!draft}
             onClick={scan}
           >
-            <ScanSearch size={15} aria-hidden />
-            {busy === "detecting" ? "正在识别…" : "自动识别 Agent"}
+            <ScanSearch size={14} aria-hidden />
+            <span>{busy === "detecting" ? "正在识别…" : "自动识别 Agent"}</span>
           </button>
           <button
             type="button"
@@ -452,20 +471,22 @@ export default function AgentsView({ coreRunning, onRunningCountChange }: Agents
             disabled={!!busy || !!draft}
             onClick={add}
           >
-            <Plus size={15} aria-hidden />
-            新建 Agent
+            <Plus size={14} aria-hidden />
+            <span>新建 Agent</span>
           </button>
         </div>
       </header>
 
       {notice && (
-        <p className="aph-banner-success px-3.5 py-2.5 text-sm" role="status">
-          {notice}
+        <p className="aph-banner-success flex items-center gap-2 px-3.5 py-2.5 text-sm" role="status">
+          <CheckCircle2 size={15} className="shrink-0" aria-hidden />
+          <span>{notice}</span>
         </p>
       )}
       {error && !draft && !hasDetected && (
-        <p className="aph-banner-danger px-3.5 py-2.5 text-sm" role="alert">
-          {error}
+        <p className="aph-banner-danger flex items-start gap-2 px-3.5 py-2.5 text-sm" role="alert">
+          <XCircle size={15} className="mt-0.5 shrink-0" aria-hidden />
+          <span>{error}</span>
         </p>
       )}
 
@@ -483,8 +504,8 @@ export default function AgentsView({ coreRunning, onRunningCountChange }: Agents
           </div>
         ) : (
           <div className="aph-card flex flex-col items-center justify-center gap-4 px-6 py-12 text-center">
-            <span className="grid size-12 place-items-center rounded-xl border border-[var(--accent-border)] bg-tint text-accent">
-              <Terminal size={22} aria-hidden />
+            <span className="grid size-11 place-items-center rounded-[var(--radius-lg)] border border-[var(--accent-border)] bg-tint text-accent">
+              <Terminal size={20} aria-hidden />
             </span>
             <div className="max-w-md space-y-1">
               <h2 className="text-base font-semibold text-ink">暂无托管应用</h2>
@@ -493,29 +514,23 @@ export default function AgentsView({ coreRunning, onRunningCountChange }: Agents
               </p>
             </div>
             <div className="flex flex-wrap items-center justify-center gap-2">
-              <button
-                type="button"
-                className={secondaryBtn}
-                disabled={!!busy}
-                onClick={scan}
-              >
-                <ScanSearch size={15} aria-hidden />
-                {busy === "detecting" ? "正在识别…" : "自动识别 Agent"}
+              <button type="button" className={secondaryBtn} disabled={!!busy} onClick={scan}>
+                <ScanSearch size={14} aria-hidden />
+                <span>{busy === "detecting" ? "正在识别…" : "自动识别 Agent"}</span>
               </button>
-              <button
-                type="button"
-                className={primaryBtn}
-                disabled={!!busy}
-                onClick={add}
-              >
-                <Plus size={15} aria-hidden />
-                新建 Agent
+              <button type="button" className={primaryBtn} disabled={!!busy} onClick={add}>
+                <Plus size={14} aria-hidden />
+                <span>新建 Agent</span>
               </button>
             </div>
           </div>
         )
-      ) : (
-        <ul className="grid gap-3.5 lg:grid-cols-2">
+      ) : useLedgerLayout ? (
+        /* Dense single-column flat ledger rows for matte-rail / matte-dock */
+        <ul
+          aria-label="托管应用列表"
+          className="aph-card divide-y divide-[var(--border-subtle)] overflow-hidden"
+        >
           {agents.map((agent) => {
             const process = running.find(({ id }) => id === agent.id);
             const canLaunch =
@@ -530,8 +545,158 @@ export default function AgentsView({ coreRunning, onRunningCountChange }: Agents
             return (
               <li
                 key={agent.id}
-                className="aph-card-interactive flex flex-col gap-3 p-4"
+                className="flex flex-wrap items-center gap-3 px-4 py-3 transition-colors hover:bg-[var(--surface-row-hover)]"
               >
+                <AgentIcon
+                  id={agent.id}
+                  name={agent.name}
+                  exePath={agent.exePath}
+                  isUwp={agent.isUwp}
+                  iconDataUrl={iconUrls[iconCacheKey(agent)]}
+                  size="sm"
+                />
+
+                <div className="min-w-44 flex-1">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <h2 className="wrap-anywhere text-sm font-semibold text-ink">{agent.name}</h2>
+                    {agent.isUwp && <span className="aph-badge aph-badge-accent">UWP</span>}
+                    {usesIsolated && <span className="aph-badge aph-badge-info">独立配置</span>}
+                    {process && (
+                      <span
+                        className={
+                          hitProxy ? "aph-badge aph-badge-success" : "aph-badge aph-badge-neutral"
+                        }
+                      >
+                        <Radio size={11} aria-hidden />
+                        <span className="aph-tabular">
+                          {hitProxy
+                            ? `活跃 ${process.activeConnections} / 累计 ${process.totalConnections}`
+                            : "待产生代理请求"}
+                        </span>
+                      </span>
+                    )}
+                  </div>
+                  <p className="mt-0.5 truncate wrap-anywhere font-mono text-xs text-muted">
+                    {agent.exePath || "尚未选择可执行文件"}
+                  </p>
+                  {agent.isUwp && (agent.uwpAumid || agent.uwpPackageName) && (
+                    <p className="mt-0.5 truncate wrap-anywhere font-mono text-[11px] text-muted">
+                      {agent.uwpAumid || agent.uwpPackageName}
+                    </p>
+                  )}
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="shrink-0" role="status">
+                    {isLaunching ? (
+                      <span className="aph-badge aph-badge-warning">
+                        <Loader2
+                          size={11}
+                          className="animate-spin motion-reduce:animate-none"
+                          aria-hidden
+                        />
+                        <span>{coreRunning ? "正在启动…" : "启动内核与应用…"}</span>
+                      </span>
+                    ) : process ? (
+                      <span className="aph-badge aph-badge-success aph-tabular">
+                        <CheckCircle2 size={11} strokeWidth={2.1} aria-hidden />
+                        <span>
+                          运行中 · PID{"\u00A0"}
+                          {process.pid}
+                        </span>
+                      </span>
+                    ) : (
+                      <span className="aph-badge aph-badge-neutral">
+                        <Square size={9} strokeWidth={2.2} aria-hidden />
+                        <span>已停止</span>
+                      </span>
+                    )}
+                  </span>
+
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {process ? (
+                      <button
+                        type="button"
+                        className={`${secondaryBtn} h-7 min-h-0 px-2.5 text-xs`}
+                        disabled={!!busy}
+                        onClick={() =>
+                          void run("stop", async () => {
+                            await killAgent(process.pid);
+                            await refreshRunning();
+                          })
+                        }
+                      >
+                        <Square size={10} strokeWidth={2.2} aria-hidden />
+                        <span>停止 Agent</span>
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        className={`${primaryBtn} h-7 min-h-0 px-2.5 text-xs`}
+                        disabled={!!busy || !canLaunch}
+                        onClick={() => void handleLaunch(agent)}
+                      >
+                        <Play size={12} aria-hidden />
+                        <span>代理启动</span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className={`${secondaryBtn} h-7 min-h-0 px-2.5 text-xs`}
+                      disabled={!!busy || !!draft}
+                      onClick={() => edit(agent)}
+                    >
+                      编辑
+                    </button>
+                    <button
+                      type="button"
+                      className={`${secondaryBtn} h-7 min-h-0 px-2.5 text-xs`}
+                      disabled={!!busy || !!process || !!draft}
+                      onClick={() =>
+                        void run("deleting", async () => {
+                          await deleteAgent(agent.id);
+                          setAgents(await getAgents());
+                        })
+                      }
+                    >
+                      删除
+                    </button>
+                    {agent.isUwp && (
+                      <button
+                        type="button"
+                        className={`${secondaryBtn} h-7 min-h-0 px-2.5 text-xs`}
+                        disabled={!!busy || !agent.uwpPackageName}
+                        onClick={() =>
+                          void run("loopback", async () => {
+                            setNotice(await fixUwpLoopback(agent.uwpPackageName));
+                          })
+                        }
+                      >
+                        回环豁免
+                      </button>
+                    )}
+                  </div>
+                </div>
+              </li>
+            );
+          })}
+        </ul>
+      ) : (
+        /* Responsive 1/2-column card grid for matte-topbar / glass-island */
+        <ul aria-label="托管应用列表" className="grid gap-3.5 lg:grid-cols-2">
+          {agents.map((agent) => {
+            const process = running.find(({ id }) => id === agent.id);
+            const canLaunch =
+              Boolean(agent.exePath) || (agent.isUwp && Boolean(agent.uwpPackageName));
+            const isBrowser = isBrowserExecutable(agent.exePath);
+            const usesIsolated = isBrowser && (agent.isolatedProfile ?? false);
+            const hitProxy =
+              process !== undefined &&
+              (process.totalConnections > 0 || process.activeConnections > 0);
+            const isLaunching = busy === "launch-" + agent.id;
+
+            return (
+              <li key={agent.id} className="aph-card-interactive flex flex-col gap-3 p-4">
                 <div className="flex items-start gap-3">
                   <AgentIcon
                     id={agent.id}
@@ -545,12 +710,8 @@ export default function AgentsView({ coreRunning, onRunningCountChange }: Agents
                       <h2 className="wrap-anywhere text-sm font-semibold text-ink">
                         {agent.name}
                       </h2>
-                      {agent.isUwp && (
-                        <span className="aph-badge aph-badge-accent">UWP</span>
-                      )}
-                      {usesIsolated && (
-                        <span className="aph-badge aph-badge-info">独立配置</span>
-                      )}
+                      {agent.isUwp && <span className="aph-badge aph-badge-accent">UWP</span>}
+                      {usesIsolated && <span className="aph-badge aph-badge-info">独立配置</span>}
                     </div>
                     <p className="mt-1 line-clamp-2 wrap-anywhere font-mono text-xs text-tertiary">
                       {agent.exePath || "尚未选择可执行文件"}
@@ -561,29 +722,29 @@ export default function AgentsView({ coreRunning, onRunningCountChange }: Agents
                       </p>
                     )}
                   </div>
-                  <span
-                    className="flex shrink-0 items-center gap-1.5 text-xs font-medium tabular-nums"
-                    role="status"
-                  >
+                  <span className="shrink-0" role="status">
                     {isLaunching ? (
-                      <>
-                        <span className="aph-dot aph-dot-starting" aria-hidden />
-                        <span className="text-[var(--status-warning)]">
-                          {coreRunning ? "正在启动…" : "正在启动内核与应用…"}
-                        </span>
-                      </>
+                      <span className="aph-badge aph-badge-warning">
+                        <Loader2
+                          size={11}
+                          className="animate-spin motion-reduce:animate-none"
+                          aria-hidden
+                        />
+                        <span>{coreRunning ? "正在启动…" : "启动内核与应用…"}</span>
+                      </span>
                     ) : process ? (
-                      <>
-                        <span className="aph-dot aph-dot-running" aria-hidden />
-                        <span className="text-[var(--status-success)]">
-                          运行中 · PID {process.pid}
+                      <span className="aph-badge aph-badge-success aph-tabular">
+                        <CheckCircle2 size={11} strokeWidth={2.1} aria-hidden />
+                        <span>
+                          运行中 · PID{"\u00A0"}
+                          {process.pid}
                         </span>
-                      </>
+                      </span>
                     ) : (
-                      <>
-                        <span className="aph-dot aph-dot-stopped" aria-hidden />
-                        <span className="text-tertiary">已停止</span>
-                      </>
+                      <span className="aph-badge aph-badge-neutral">
+                        <Square size={9} strokeWidth={2.2} aria-hidden />
+                        <span>已停止</span>
+                      </span>
                     )}
                   </span>
                 </div>
@@ -592,17 +753,19 @@ export default function AgentsView({ coreRunning, onRunningCountChange }: Agents
                   <div className="flex flex-wrap items-center gap-2">
                     <span
                       className={
-                        "aph-badge " + (hitProxy ? "aph-badge-success" : "aph-badge-neutral")
+                        hitProxy ? "aph-badge aph-badge-success" : "aph-badge aph-badge-neutral"
                       }
                     >
                       {hitProxy ? (
-                        <span className="aph-dot aph-dot-running" aria-hidden />
+                        <CheckCircle2 size={11} aria-hidden />
                       ) : (
                         <Radio size={12} aria-hidden />
                       )}
-                      {hitProxy
-                        ? `活跃 ${process.activeConnections} / 累计 ${process.totalConnections} 连接`
-                        : "受控启动 · 待产生代理请求"}
+                      <span className="aph-tabular">
+                        {hitProxy
+                          ? `活跃 ${process.activeConnections} / 累计 ${process.totalConnections}\u00A0连接`
+                          : "受控启动 · 待产生代理请求"}
+                      </span>
                     </span>
                   </div>
                 )}
@@ -621,7 +784,7 @@ export default function AgentsView({ coreRunning, onRunningCountChange }: Agents
                       }
                     >
                       <CircleStop size={15} aria-hidden />
-                      停止 Agent
+                      <span>停止 Agent</span>
                     </button>
                   ) : (
                     <button
@@ -631,7 +794,7 @@ export default function AgentsView({ coreRunning, onRunningCountChange }: Agents
                       onClick={() => void handleLaunch(agent)}
                     >
                       <Play size={15} aria-hidden />
-                      代理启动
+                      <span>代理启动</span>
                     </button>
                   )}
                   <button
@@ -676,7 +839,7 @@ export default function AgentsView({ coreRunning, onRunningCountChange }: Agents
         </ul>
       )}
 
-      {/* ==================== Auto-Detect Glass Dialog ==================== */}
+      {/* ==================== Auto-Detect Dialog ==================== */}
       <dialog
         ref={detectDialogRef}
         aria-labelledby={detectTitleId}
@@ -693,9 +856,9 @@ export default function AgentsView({ coreRunning, onRunningCountChange }: Agents
           <div className="flex min-h-0 flex-1 flex-col">
             <div className="flex items-start justify-between gap-3 border-b border-[var(--border-subtle)] px-5 py-4">
               <div className="min-w-0">
-                <h1 id={detectTitleId} className="text-lg font-semibold text-ink">
+                <h2 id={detectTitleId} className="text-base font-semibold text-ink">
                   识别到的主流 Agent（{detected.length}）
-                </h1>
+                </h2>
                 <p className="mt-1 text-xs text-muted">
                   勾选需要导入或更新的 Agent，UWP 应用会自动填充 AUMID 以使用原生打包注入模式。
                 </p>
@@ -707,17 +870,21 @@ export default function AgentsView({ coreRunning, onRunningCountChange }: Agents
                 disabled={busy === "importing"}
                 onClick={() => detectDialogRef.current?.close()}
               >
-                <X size={17} aria-hidden />
+                <X size={16} aria-hidden />
               </button>
             </div>
 
             <div className="aph-scroll min-h-0 flex-1 overflow-y-auto p-5">
               {error && (
-                <p className="aph-banner-danger mb-3 px-3.5 py-2.5 text-sm" role="alert">
-                  {error}
+                <p
+                  className="aph-banner-danger mb-3 flex items-start gap-2 px-3.5 py-2.5 text-sm"
+                  role="alert"
+                >
+                  <XCircle size={15} className="mt-0.5 shrink-0" aria-hidden />
+                  <span>{error}</span>
                 </p>
               )}
-              <ul className="grid gap-2.5">
+              <ul className="grid gap-2">
                 {detected.map((item) => {
                   const status = detectionStatus(item, agents);
                   const badge =
@@ -729,7 +896,7 @@ export default function AgentsView({ coreRunning, onRunningCountChange }: Agents
                   return (
                     <li
                       key={item.id}
-                      className="aph-card-inset p-3.5 transition-colors hover:border-[var(--border-default)]"
+                      className="aph-card-inset p-3 transition-colors hover:border-[var(--border-strong)]"
                     >
                       <label className="flex cursor-pointer items-start gap-3">
                         <input
@@ -757,11 +924,11 @@ export default function AgentsView({ coreRunning, onRunningCountChange }: Agents
                             <span className="aph-badge aph-badge-accent">{item.source}</span>
                             <span className={badge.className}>{badge.text}</span>
                           </div>
-                          <p className="mt-1 wrap-anywhere font-mono text-xs text-tertiary">
+                          <p className="mt-1 wrap-anywhere font-mono text-xs text-muted">
                             {item.exePath}
                           </p>
                           {item.isUwp && (item.uwpAumid || item.uwpPackageName) && (
-                            <p className="mt-0.5 wrap-anywhere font-mono text-xs text-tertiary opacity-80">
+                            <p className="mt-0.5 wrap-anywhere font-mono text-xs text-muted">
                               {item.uwpAumid
                                 ? `AUMID: ${item.uwpAumid}`
                                 : `PackageFamilyName: ${item.uwpPackageName}`}
@@ -797,7 +964,7 @@ export default function AgentsView({ coreRunning, onRunningCountChange }: Agents
         )}
       </dialog>
 
-      {/* ==================== Agent Editor Glass Dialog ==================== */}
+      {/* ==================== Agent Editor Dialog ==================== */}
       <dialog
         ref={editorDialogRef}
         aria-labelledby={editorTitleId}
@@ -815,9 +982,9 @@ export default function AgentsView({ coreRunning, onRunningCountChange }: Agents
         {draft && (
           <form onSubmit={save} className="flex min-h-0 flex-1 flex-col">
             <div className="flex items-center justify-between gap-3 border-b border-[var(--border-subtle)] px-5 py-4">
-              <h1 id={editorTitleId} className="text-lg font-semibold text-ink">
+              <h2 id={editorTitleId} className="text-base font-semibold text-ink">
                 {isEditingExisting ? "编辑 Agent" : "新建 Agent"}
-              </h1>
+              </h2>
               <button
                 type="button"
                 className={ghostBtn}
@@ -825,15 +992,19 @@ export default function AgentsView({ coreRunning, onRunningCountChange }: Agents
                 disabled={busy === "saving"}
                 onClick={() => editorDialogRef.current?.close()}
               >
-                <X size={17} aria-hidden />
+                <X size={16} aria-hidden />
               </button>
             </div>
 
             <div className="aph-scroll min-h-0 flex-1 overflow-y-auto p-5">
               <div className="grid gap-4">
                 {error && (
-                  <p className="aph-banner-danger px-3.5 py-2.5 text-sm" role="alert">
-                    {error}
+                  <p
+                    className="aph-banner-danger flex items-start gap-2 px-3.5 py-2.5 text-sm"
+                    role="alert"
+                  >
+                    <XCircle size={15} className="mt-0.5 shrink-0" aria-hidden />
+                    <span>{error}</span>
                   </p>
                 )}
 
@@ -889,8 +1060,8 @@ export default function AgentsView({ coreRunning, onRunningCountChange }: Agents
                       })
                     }
                   >
-                    <FolderOpen size={15} aria-hidden />
-                    浏览 .exe
+                    <FolderOpen size={14} aria-hidden />
+                    <span>浏览 .exe</span>
                   </button>
                   <button
                     type="button"
@@ -898,17 +1069,17 @@ export default function AgentsView({ coreRunning, onRunningCountChange }: Agents
                     disabled={!!busy}
                     onClick={openUwpPicker}
                   >
-                    <Package size={15} aria-hidden />
-                    {busy === "uwp-list" ? "读取中…" : "选择 UWP 应用"}
+                    <Package size={14} aria-hidden />
+                    <span>{busy === "uwp-list" ? "读取中…" : "选择 UWP 应用"}</span>
                   </button>
                 </div>
 
                 {filteredUwp && (
-                  <div className="aph-card-inset grid gap-2 p-3.5">
+                  <div className="aph-card-inset grid gap-2 p-3">
                     <div className="flex items-center gap-2">
                       <input
                         className={textInput + " flex-1"}
-                        placeholder="搜索已安装的 Microsoft Store / UWP 应用（如 Codex、Claude）…"
+                        placeholder="搜索已安装的 Microsoft Store / UWP 应用…"
                         value={uwpQuery}
                         onChange={(event) => setUwpQuery(event.target.value)}
                       />
@@ -939,7 +1110,7 @@ export default function AgentsView({ coreRunning, onRunningCountChange }: Agents
                                   {app.aumid || app.packageFamilyName}
                                 </span>
                               </div>
-                              <p className="mt-0.5 truncate font-mono text-xs text-tertiary">
+                              <p className="mt-0.5 truncate font-mono text-xs text-muted">
                                 {app.launchPath}
                               </p>
                             </button>
@@ -956,7 +1127,7 @@ export default function AgentsView({ coreRunning, onRunningCountChange }: Agents
                     <div key={index} className="flex gap-2">
                       <input
                         className={textInput + " flex-1"}
-                        aria-label={"参数 " + (index + 1)}
+                        aria-label={`参数 ${index + 1}`}
                         value={value}
                         onChange={(event) =>
                           setDraft({
@@ -970,7 +1141,7 @@ export default function AgentsView({ coreRunning, onRunningCountChange }: Agents
                       <button
                         type="button"
                         className={secondaryBtn}
-                        aria-label={"删除参数 " + (index + 1)}
+                        aria-label={`移除参数 ${index + 1}`}
                         onClick={() =>
                           setDraft({
                             ...draft,
@@ -992,7 +1163,7 @@ export default function AgentsView({ coreRunning, onRunningCountChange }: Agents
                 </fieldset>
 
                 <div className="grid gap-2.5 text-sm text-muted">
-                  <p className="text-xs text-tertiary">
+                  <p className="text-xs text-muted">
                     子进程代理已由共享 ProxyLane 宿主自动开启（覆盖 Electron 网络服务与终端 CLI 子命令）。
                   </p>
                   <div className="flex flex-col gap-2">
@@ -1076,7 +1247,7 @@ export default function AgentsView({ coreRunning, onRunningCountChange }: Agents
         )}
       </dialog>
 
-      {/* ==================== Conflict Takeover Glass Dialog ==================== */}
+      {/* ==================== Conflict Takeover Dialog ==================== */}
       <dialog
         ref={conflictDialogRef}
         aria-labelledby={conflictTitleId}
@@ -1091,22 +1262,33 @@ export default function AgentsView({ coreRunning, onRunningCountChange }: Agents
           }
         }}
       >
-        <div className="flex flex-col gap-3 p-6">
+        <div className="flex flex-col gap-3 p-5">
           <div className="flex items-start gap-3">
-            <span className="grid size-9 shrink-0 place-items-center rounded-lg border border-[var(--status-warning-border)] bg-[var(--status-warning-bg)] text-[var(--status-warning)]">
-              <AlertTriangle size={18} aria-hidden />
+            <span className="grid size-9 shrink-0 place-items-center rounded-[var(--radius-md)] border border-[var(--status-warning-border)] bg-[var(--status-warning-bg)] text-[var(--status-warning)]">
+              <AlertTriangle size={17} aria-hidden />
             </span>
-            <div className="min-w-0">
-              <h1 id={conflictTitleId} className="text-lg font-semibold text-ink">
+            <div className="min-w-0 flex-1">
+              <h2 id={conflictTitleId} className="text-base font-semibold text-ink">
                 {conflict?.timedOut ? "旧实例尚未完成退出" : "检测到已有未托管实例在运行"}
-              </h1>
-              <p className="mt-1.5 text-sm leading-relaxed text-muted">{conflict?.message}</p>
+              </h2>
+              <p className="mt-1 text-sm leading-relaxed text-muted">{conflict?.message}</p>
             </div>
+            <form method="dialog">
+              <button
+                type="submit"
+                value="cancel"
+                disabled={takeoverBusy}
+                aria-label="关闭"
+                className="aph-btn-ghost size-7 p-0!"
+              >
+                <X size={16} aria-hidden />
+              </button>
+            </form>
           </div>
-          <p className="aph-card-inset px-3 py-2 text-xs text-tertiary">
+          <p className="aph-card-inset px-3 py-2 text-xs text-muted">
             提示：请先确认该应用内没有未保存的文件或会话，再由 AgentProxyHub 关闭现有实例并通过代理通道重启。
           </p>
-          <div className="mt-2 flex flex-wrap justify-end gap-2">
+          <div className="mt-1 flex flex-wrap justify-end gap-2">
             <form method="dialog">
               <button
                 ref={conflictCancelBtnRef}

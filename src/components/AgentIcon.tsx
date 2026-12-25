@@ -237,7 +237,10 @@ export default function AgentIcon({
   const [failedUrl, setFailedUrl] = useState<string | null>(null);
   const brand = detectBrand(id, name, exePath);
   const showNativeImage = Boolean(iconDataUrl && failedUrl !== iconDataUrl);
-  const sizeClass = size === "sm" ? "size-8 rounded-lg" : "size-10 rounded-xl";
+  const sizeClass =
+    size === "sm"
+      ? "size-8 rounded-[var(--radius-md)]"
+      : "size-9 rounded-[var(--radius-lg)]";
 
   if (showNativeImage) {
     return (

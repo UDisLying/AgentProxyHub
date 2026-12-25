@@ -1,12 +1,22 @@
+export type UiThemePreset = "matte-rail" | "matte-topbar" | "matte-dock" | "glass-island";
 export type ThemeMode = "dark" | "light" | "system";
 export type AtmospherePreset = "aurora" | "nebula" | "obsidian" | "mist";
 export type DensityMode = "compact" | "default" | "comfortable";
 
 export interface AppearanceConfig {
+  uiPreset: UiThemePreset;
   theme: ThemeMode;
-  atmosphere: AtmospherePreset;
   density: DensityMode;
+  atmosphere: AtmospherePreset;
   glassOpacity: number;
+}
+
+export interface UiThemePresetMeta {
+  id: UiThemePreset;
+  label: string;
+  shortLabel: string;
+  description: string;
+  group: "matte" | "glass";
 }
 
 export interface AtmospherePresetMeta {
@@ -21,6 +31,37 @@ export interface AtmospherePresetMeta {
 }
 
 export const APPEARANCE_STORAGE_KEY = "agentproxyhub:appearance:v1";
+
+export const UI_THEME_PRESETS: readonly UiThemePresetMeta[] = [
+  {
+    id: "matte-rail",
+    label: "哑光 · 图标轨工作台",
+    shortLabel: "图标轨",
+    description: "左侧紧凑图标轨 + 双栏检查器，适合桌面常驻与高效运维",
+    group: "matte",
+  },
+  {
+    id: "matte-topbar",
+    label: "哑光 · 顶部控制带",
+    shortLabel: "顶部控制带",
+    description: "全宽顶部导航与常驻代理控制条，表格与日志视野更宽",
+    group: "matte",
+  },
+  {
+    id: "matte-dock",
+    label: "哑光 · 底部主控坞",
+    shortLabel: "底部主控坞",
+    description: "全幅控制台 + 底部主控操作坞，窄窗与托盘场景友好",
+    group: "matte",
+  },
+  {
+    id: "glass-island",
+    label: "经典 · 悬浮玻璃岛",
+    shortLabel: "悬浮玻璃岛",
+    description: "半透明毛玻璃岛屿与氛围光晕，支持四套氛围色与透明度调节",
+    group: "glass",
+  },
+] as const;
 
 export const ATMOSPHERE_PRESETS: readonly AtmospherePresetMeta[] = [
   {
@@ -66,12 +107,19 @@ export const ATMOSPHERE_PRESETS: readonly AtmospherePresetMeta[] = [
 ] as const;
 
 export const DEFAULT_APPEARANCE: Readonly<AppearanceConfig> = Object.freeze({
+  uiPreset: "matte-rail",
   theme: "dark",
-  atmosphere: "aurora",
   density: "default",
+  atmosphere: "aurora",
   glassOpacity: 74,
 });
 
+const UI_PRESET_IDS = new Set<string>([
+  "matte-rail",
+  "matte-topbar",
+  "matte-dock",
+  "glass-island",
+]);
 const THEME_MODES = new Set<string>(["dark", "light", "system"]);
 const ATMOSPHERE_IDS = new Set<string>(["aurora", "nebula", "obsidian", "mist"]);
 const DENSITY_MODES = new Set<string>(["compact", "default", "comfortable"]);
@@ -89,6 +137,10 @@ export function normalizeAppearance(
     return { ...base };
   }
   const obj = raw as Record<string, unknown>;
+  const uiPreset: UiThemePreset =
+    typeof obj.uiPreset === "string" && UI_PRESET_IDS.has(obj.uiPreset)
+      ? (obj.uiPreset as UiThemePreset)
+      : base.uiPreset;
   const theme: ThemeMode =
     typeof obj.theme === "string" && THEME_MODES.has(obj.theme)
       ? (obj.theme as ThemeMode)
@@ -102,9 +154,10 @@ export function normalizeAppearance(
       ? (obj.density as DensityMode)
       : base.density;
   return {
+    uiPreset,
     theme,
-    atmosphere,
     density,
+    atmosphere,
     glassOpacity: clampNumber(obj.glassOpacity, 55, 96, base.glassOpacity),
   };
 }
@@ -150,9 +203,16 @@ export function applyAppearanceToDocument(
   if (typeof document === "undefined" || !document.documentElement) return resolved;
   const root = document.documentElement;
   root.dataset.theme = resolved;
-  root.dataset.atmosphere = cfg.atmosphere;
+  root.dataset.ui = cfg.uiPreset === "glass-island" ? "glass" : "matte";
+  root.dataset.layout = cfg.uiPreset;
   root.dataset.density = cfg.density;
-  root.style.setProperty("--glass-alpha", `${(cfg.glassOpacity / 100).toFixed(2)}`);
+  if (cfg.uiPreset === "glass-island") {
+    root.dataset.atmosphere = cfg.atmosphere;
+    root.style.setProperty("--glass-alpha", `${(cfg.glassOpacity / 100).toFixed(2)}`);
+  } else {
+    delete root.dataset.atmosphere;
+    root.style.removeProperty("--glass-alpha");
+  }
   const meta = document.querySelector('meta[name="color-scheme"]');
   if (meta) {
     meta.setAttribute("content", cfg.theme === "system" ? "dark light" : cfg.theme);
