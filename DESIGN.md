@@ -6,15 +6,15 @@
 - **状态**：`已确认`（待实机 Tauri 窗口签收项见文末「验证边界」）
 - **适用版本**：`v2.4.0+`（Studio Matte 集成版，4 套界面预设实时可切）
 - **目标平台**：Windows 桌面端（Tauri 2 无边框窗口，默认 `1000×640`，最小 `520×420`）
-- **单一可信源**：[src/tokens.css](./src/tokens.css) → [src/styles.css](./src/styles.css)（Tailwind v4 `@theme` 映射，禁止散落裸色值）
+- **单一可信源**：[src/shared/styles/tokens.css](./src/shared/styles/tokens.css) → [src/shared/styles/styles.css](./src/shared/styles/styles.css)（Tailwind v4 `@theme` 映射，禁止散落裸色值）
 
 ---
 
 ## 1. 单一 Token 源与 `@theme` 映射
 
-- 所有语义色彩、字阶、间距、圆角、壳体尺寸与动效时长集中定义在 [src/tokens.css](./src/tokens.css)。
-- [src/styles.css](./src/styles.css) 的 `@theme` 块只做 `var(--...)` 转发（如 `--color-canvas: var(--bg-canvas)`、`--color-on-accent: var(--text-on-accent)`、`--font-sans: var(--font-sans)`），**零裸色值**。
-- 外观切换通过 `document.documentElement.dataset`（`data-theme`、`data-ui` / 预设、`data-atmosphere`、`data-density`）驱动；偏好持久化沿用 `localStorage` 键 `agentproxyhub:appearance:v1`。
+- 所有语义色彩、字阶、间距、圆角、壳体尺寸与动效时长集中定义在 [src/shared/styles/tokens.css](./src/shared/styles/tokens.css)。
+- [src/shared/styles/styles.css](./src/shared/styles/styles.css) 的 `@theme` 块只做 `var(--...)` 转发（如 `--color-canvas: var(--bg-canvas)`、`--color-on-accent: var(--text-on-accent)`、`--font-sans: var(--font-sans)`），**零裸色值**。
+- 外观切换通过 `document.documentElement.dataset`（`data-theme`、`data-ui` / 预设、`data-atmosphere`、`data-density`）驱动；偏好写入 `agentproxyhub:appearance:v3`，仅在新键缺失时导入旧的 `v1` 偏好。
 
 ---
 

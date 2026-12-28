@@ -26,6 +26,8 @@ AgentProxyHub 将 **本地受控 `mihomo` 内核** 与 **按应用分型的进�
 
 ## 架构总览
 
+代码按内置客户端规则、应用用例和系统适配器组织。参见[目录与扩展指南](docs/architecture.md)和[分阶段验收记录](docs/refactor-validation.md)。
+
 ```mermaid
 flowchart LR
     UI["AgentProxyHub\n(Tauri v2 · Rust + React)"]
@@ -91,7 +93,7 @@ flowchart LR
 2. 在 **内核** 页点击 **启动内核**，可点 **链路自检** 确认通用链路与 Gemini 链路均畅通。
 3. 在 **应用** 页自动扫描本机已安装的 AI Agent（或手动添加 `.exe` / UWP 应用），点击 **代理启动** 即可在实时监控中看到该应用的代理命中连接数。
 
-> 运行时配置文件保存在 `%APPDATA%\AgentProxyHub\`（含 `settings.json`、`agents.json`、`config.yaml`）。
+> 首次启动会将旧配置单向导入 `%APPDATA%\AgentProxyHub\v3\config\`。运行时生成的 `config.yaml` 位于 `v3\runtime\`。迁移完成后只写新格式，**不支持回退到旧版本**。如启动时提示修复，请检查提示中的文件和目录权限后重试，避免用旧文件覆盖当前配置。
 
 ---
 
@@ -112,8 +114,13 @@ flowchart LR
    # 前端类型检查与构建
    npm run build
 
-   # Rust 单元测试
-   cargo test --locked --manifest-path src-tauri/Cargo.toml
+   # 前端订阅与 IPC 注册检查
+   node --test scripts/test-stores.mjs
+   node scripts/check-ipc.mjs
+
+   # 纯规则测试与整个工作区
+   cargo test --locked --manifest-path src-tauri/Cargo.toml -p aph-rules
+   cargo test --workspace --locked --manifest-path src-tauri/Cargo.toml
 
    # 首次发版前初始化应用内更新签名密钥（仅需执行一次，私钥严禁入库）
    ./scripts/release.ps1 -InitSigningKey

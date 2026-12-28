@@ -7,11 +7,12 @@
 
 | Decision ID | 日期 | 状态 | 适用范围 | 选定方向（摘要） | 关联文件 |
 |---|---|---|---|---|---|
-| `D-001` | `2026-12-25` | `已确认` | 默认主题与主壳体 | 采用 Studio Matte 哑光 `matte-rail`（Option B）为默认主题与布局 | `DESIGN.md`、`src/tokens.css` |
-| `D-002` | `2026-12-25` | `已确认` | 外观预设架构 | 保留并集成全部 4 套预设（`matte-rail`、`matte-topbar`、`matte-dock`、`glass-island`），兼容旧 `localStorage` | `src/appearance.ts`、`SettingsView.tsx` |
-| `D-003` | `2026-12-25` | `已确认` | 中文字体策略 | 保留系统 CJK 字体回退栈，不内嵌 `@fontsource-variable/noto-sans-sc` | `src/tokens.css`、`package.json` |
-| `D-004` | `2026-12-25` | `已确认` | 无障碍与极窄视口修复 | 强化 WCAG AA 语义文字 Token（`#0b1018` / `*-text`），`matte-dock` 在 `< 640px` 隐藏节点芯片保端口完整 | `src/tokens.css`、`scripts/ui-integrated-audit.mjs` |
+| `D-001` | `2026-12-25` | `已确认` | 默认主题与主壳体 | 采用 Studio Matte 哑光 `matte-rail`（Option B）为默认主题与布局 | `DESIGN.md`、`src/shared/styles/tokens.css` |
+| `D-002` | `2026-12-25` | `已确认` | 外观预设架构 | 保留并集成全部 4 套预设（`matte-rail`、`matte-topbar`、`matte-dock`、`glass-island`），兼容旧 `localStorage` | `src/app/appearance/index.ts`、`src/features/settings/ui/SettingsView.tsx` |
+| `D-003` | `2026-12-25` | `已确认` | 中文字体策略 | 保留系统 CJK 字体回退栈，不内嵌 `@fontsource-variable/noto-sans-sc` | `src/shared/styles/tokens.css`、`package.json` |
+| `D-004` | `2026-12-25` | `已确认` | 无障碍与极窄视口修复 | 强化 WCAG AA 语义文字 Token（`#0b1018` / `*-text`），`matte-dock` 在 `< 640px` 隐藏节点芯片保端口完整 | `src/shared/styles/tokens.css`、`scripts/ui-integrated-audit.mjs` |
 | `D-005` | `2026-12-25` | `已废弃`（参考保留） | 探索分支处置 | 不直接合并独立探索分支，保留 `ui/matte-opt-a`/`b`/`c` 作为历史对照 | Git 分支与 worktree |
+| `D-006` | `2026-12-28` | `已确认` | 架构与升级 | Cargo Workspace、内置模块扩展、配置单向迁移 | [架构说明](docs/architecture.md) |
 
 ---
 
@@ -40,11 +41,11 @@
 - **日期**：`2026-12-25`
 - **状态**：`已确认`
 - **确认人 / 来源**：用户明确指令（“将这几个主题全部加入并构建”）
-- **适用范围**：`src/appearance.ts`、`SettingsView.tsx`、`src/tokens.css`、全局壳体
+- **适用范围**：`src/app/appearance/index.ts`、`src/features/settings/ui/SettingsView.tsx`、`src/shared/styles/tokens.css`、全局壳体
 - **选定方向**：
   - 同时保留并实时可切 4 套预设：`matte-rail`（默认）、`matte-topbar`、`matte-dock`、`glass-island`。
   - 设置页以 `2×2` 网格呈现 `[data-ui-preset="<id>"]` 选择器；仅在选择 `glass-island` 时展开氛围色板（`aurora` / `nebula` / `obsidian` / `mist`）与透明度滑块。
-  - 持久化继续沿用 `localStorage` 键 `agentproxyhub:appearance:v1`，通过归一化函数向后兼容旧配置（缺省预设字段时回退到默认值 `matte-rail`）。
+  - 初版持久化使用 `localStorage` 键 `agentproxyhub:appearance:v1`，通过归一化函数向后兼容旧配置（缺省预设字段时回退到默认值 `matte-rail`）。
 - **选择理由与证据**：
   - 兼顾默认界面的工程克制与存量用户对原有 Style B 浮岛玻璃、顶部工具栏和底部 Dock 习惯的偏好，零迁移成本、不丢失历史主题/氛围/密度设置。
 - **被放弃方案**：
@@ -60,7 +61,7 @@
 
 - **日期**：`2026-12-25`
 - **状态**：`已确认`
-- **适用范围**：`src/tokens.css`、`package.json`、前端打包体积
+- **适用范围**：`src/shared/styles/tokens.css`、`package.json`、前端打包体积
 - **选定方向**：
   - 仅本地打包拉丁/等宽变量字体（`@fontsource-variable/inter`、`@fontsource-variable/jetbrains-mono`），中文使用系统回退栈：`"PingFang SC", "Microsoft YaHei UI", "Microsoft YaHei", "Noto Sans CJK SC", "Source Han Sans SC", system-ui`。
   - 严禁引入 CDN 在线字体，确保完全符合 `style-src 'self'` CSP 与离线可用要求。
@@ -105,3 +106,10 @@
   - 3 个方案的设计与对比度修复已统一集成到主分支的 4 预设架构中，不再单独合并上述探索分支；现阶段保留分支指针与 worktree 仅作视觉与代码差异对照，后续确认集成版稳定并获用户批准后再行清理。
 - **复核触发条件**：
   - 集成版通过本地 `scripts/ui-integrated-audit.mjs` 审计与实机 Tauri 窗口签收后，询问用户是否删除临时 worktree 与分支。
+
+### `D-006` · 内置扩展与单向升级
+
+- 独立的 `aph-rules` 包定义内置客户端、参数策略和纯校验。桌面包保留系统能力、进程所有权与更新助手。扩展随主程序编译发布。
+- 业务配置启用 v3 目录，升级成功后不再写旧格式，也不支持降级。设置保存失败时，只恢复本次操作改变的运行状态。
+- 本决策更新 D-002 的写入规则。外观键改为 `agentproxyhub:appearance:v3`，仅在新键缺失时读取 v1。首次挂载保留无法解析的数据，明确编辑后才允许覆盖。
+- 四套布局、默认预设及 D-004 的 640 像素断点保持不变。版本号与正式发布单独处理。

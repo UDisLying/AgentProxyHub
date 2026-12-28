@@ -33,5 +33,11 @@ jobs:
       - name: Typecheck and build frontend
         run: npm run build
 
+      - name: Check desktop IPC registrations
+        run: node scripts/check-ipc.mjs
+
+      - name: Test frontend subscriptions
+        run: node --test scripts/test-stores.mjs
+
       - name: Run Rust unit tests
-        run: cargo test --locked --manifest-path src-tauri/Cargo.toml
+        run: cargo test --workspace --locked --manifest-path src-tauri/Cargo.toml

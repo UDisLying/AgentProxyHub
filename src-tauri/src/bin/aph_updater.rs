@@ -124,6 +124,9 @@ mod win_impl {
     }
 
     fn run_handoff(args: &HelperArgs, logger: &Logger) -> Result<(), (Option<i32>, String)> {
+        if !super::update_handoff::strictly_newer(env!("CARGO_PKG_VERSION"), &args.version) {
+            return Err((None, "目标必须为更高版本的正式安装包。".to_owned()));
+        }
         if !args.installer.is_file() {
             return Err((
                 None,
@@ -189,7 +192,8 @@ mod win_impl {
             return Ok(());
         }
         let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
-        let wait = unsafe { WaitForSingleObject(handle.as_raw_handle(), timeout.as_millis() as u32) };
+        let wait =
+            unsafe { WaitForSingleObject(handle.as_raw_handle(), timeout.as_millis() as u32) };
         match wait {
             WAIT_OBJECT_0 => {
                 logger.log(&format!("parent pid {pid} exited cleanly"));
@@ -246,7 +250,10 @@ mod win_impl {
         }
     }
 
-    fn run_elevated_and_wait(installer: &Path, args: &[&str]) -> Result<i32, (Option<i32>, String)> {
+    fn run_elevated_and_wait(
+        installer: &Path,
+        args: &[&str],
+    ) -> Result<i32, (Option<i32>, String)> {
         let verb = encode_wide(OsStr::new("runas"));
         let file = encode_wide(installer.as_os_str());
         let params_joined = args.join(" ");
